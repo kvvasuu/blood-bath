@@ -20,6 +20,8 @@ struct Scene {
   top: f32,         // height of the blood's field, it reaches up into the shaft
   size: f32,        // radius of the ball, 0 when there is none
   ball: vec4f,      // where it is, and how bright it glows
+  push: vec3f,      // how fast it moves
+  frame: f32,       // counts up to 1024 and starts again
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(1) @binding(0) var shadowMap: texture_depth_2d;
@@ -164,6 +166,9 @@ fn toLetter(p: vec3f) -> f32 {
   return length(max(d, vec2f(0))) + min(max(d.x, d.y), 0.);
 }
 
+// How much of a surface is covered in blood, 0 to 1.
+fn bloody(s: Surface) -> f32 { return smoothstep(.4, .9, 1. - s.albedo.g / s.albedo.r); }
+
 // A film of blood where it has been. n is the normal of the bare shape.
 fn stained(s: Surface, p: vec3f, n: vec3f) -> Surface {
   // The field is coarse. Looking a little beside the point gives the stain a ragged edge.
@@ -201,26 +206,6 @@ fn shade(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
   let spark = pow(max(dot(s.normal, normalize(view + at)), 0.), 40.) * 2.;
 
   return s.albedo * light + LAMP * (shine + sheen * s.open) * s.gloss + ball * (spark * s.gloss + s.glow * vec3f(1., .02, .014));
-}
-
-// Smoke between the glass and p, lit by the beam and cut by the letter.
-fn air(color: vec3f, p: vec3f, pixel: vec2f) -> vec3f {
-  let ray = p - scene.eye;
-  let start = scene.eye + ray * (scene.eye.z - scene.tank.z * .5) / (scene.eye.z - p.z);
-  let path = p - start;
-  let far = length(path);
-  let jitter = hash(vec3i(vec2i(pixel), i32(fract(scene.time) * 60.) + 99));
-  var glow = 0.;
-  for (var i = 0; i < 22; i++) {
-    let q = start + path * (f32(i) + jitter) / 22.;
-    let lit = beam(q);
-    if (lit < .01) { continue; }
-    let s = sunSpace(q);
-    let smoke = .25 + 1.5 * pow(noise(q * vec3f(2.3, 1.7, 2.3) + vec3f(.06, -.13, .04) * scene.time), 2.);
-    glow += lit * smoke * textureSampleCompareLevel(shadowMap, shadowSampler, s.xy, s.z);
-  }
-  glow *= far / 22. * scene.lamp;
-  return color * exp(-far * .16) + LAMP * glow * .115 + halo(start, path / far, far);
 }
 
 // Film: vignette, tone curve and grain.
@@ -301,8 +286,8 @@ struct Letter {
   let albedo = vec3f(.33) * tone(v.p * 1.4 + 20.) * (1. - .45 * runs) * (1. + .35 * worn);
 
   let open = mix(.6, 1., smoothstep(0., .9, v.p.y));
-  let color = shade(v.p, stained(Surface(albedo, normal, .03, open, 0.), v.p, v.n), v.clip.xy);
-  return develop(air(color, v.p, v.clip.xy), v.p, v.clip.xy);
+  let s = stained(Surface(albedo, normal, .03, open, 0.), v.p, v.n);
+  return develop(air(shade(v.p, s, v.clip.xy), v.p, bloody(s)), v.p, v.clip.xy);
 }
 
 // ---- cell: back, left, right, floor, ceiling ----
@@ -460,8 +445,9 @@ fn lookUp(p: vec3f, h: vec2f, pixel: f32) -> vec3f {
   open *= 1. - .6 * exp(-foot * 4.) * f32(v.n.y > .5);
 
   let puddle = smoothstep(.42, .6, fbm(v.p * vec3f(1.7, 1, 1.7) + 3., 3)) * f32(v.n.y > .5);
-  let s = Surface(albedo * mix(1., .45, puddle), normalize(mix(normal, v.n, puddle * .9)), mix(.03, .5, puddle), open, 0.);
-  var color = shade(v.p, stained(s, v.p, v.n), v.clip.xy);
+  let bare = Surface(albedo * mix(1., .45, puddle), normalize(mix(normal, v.n, puddle * .9)), mix(.03, .5, puddle), open, 0.);
+  let s = stained(bare, v.p, v.n);
+  var color = shade(v.p, s, v.clip.xy);
 
   if (v.n.y < -.5) {
     // The rim is chipped and catches the light of the shaft.
@@ -474,5 +460,5 @@ fn lookUp(p: vec3f, h: vec2f, pixel: f32) -> vec3f {
     color = mix(color, broken, smoothstep(.004, -.004, rim - chip));
     if (rim < 0.) { color = mix(color, lookUp(v.p, opening, pixel), smoothstep(0., -.006, rim)); }
   }
-  return develop(air(color, v.p, v.clip.xy), v.p, v.clip.xy);
+  return develop(air(color, v.p, bloody(s)), v.p, v.clip.xy);
 }

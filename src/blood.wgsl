@@ -330,5 +330,5 @@ struct Lit {
   // Up the shaft it counts as part of the ceiling. The view grazes it, so a pixel there is a centimetre deep.
   let seen = start + ray * min(t, roof - .03);
   let clip = scene.viewProj * vec4f(seen, 1);
-  return Lit(vec4f(develop(air(color, seen, v.clip.xy), seen, v.clip.xy).rgb, cover), clip.z / clip.w);
+  return Lit(vec4f(develop(air(color, seen, 1.), seen, v.clip.xy).rgb, cover), clip.z / clip.w);
 }

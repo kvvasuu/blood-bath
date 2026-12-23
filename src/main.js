@@ -2,14 +2,16 @@ import { mesh, DEPTH as LETTER_DEPTH } from './k.js'
 import sceneCode from './scene.wgsl?raw'
 import bloodCode from './blood.wgsl?raw'
 import ballCode from './ball.wgsl?raw'
+import fogCode from './fog.wgsl?raw'
 
 // The glass is the screen: the cell takes its proportions and the camera looks straight at the back wall.
-const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2
+const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2, SHAFT = .625   // metres, the shaft is the same as in bath.js
 const EYE_DISTANCE = 3.4
 const HATCH = [1.15, .62], BARS = { gap: .29, radius: .034, rise: .13 }   // the same as in scene.wgsl
 const MAX_PARTICLES = 40000, FINER = 4   // voxels of the surface per cell of the simulation
 const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
 const SAMPLES = 4
+const FOG = [96, 48], WIND = .08   // cells from the floor to the ceiling and from the glass to the back wall, and the size of the cells of moving air
 
 // ---- device ----
 
@@ -25,7 +27,7 @@ const canvasFormat = navigator.gpu.getPreferredCanvasFormat()
 const format = canvasFormat + '-srgb'
 context.configure({ device, format: canvasFormat, viewFormats: [format] })
 
-const module = device.createShaderModule({ code: [sceneCode, bloodCode, ballCode].join('\n') })
+const module = device.createShaderModule({ code: [sceneCode, bloodCode, ballCode, fogCode].join('\n') })
 
 // ---- resources ----
 
@@ -36,7 +38,7 @@ device.queue.writeBuffer(letterBuffer, 0, letter)
 // Position, velocity, and how full the cell is around every particle.
 const particleBuffers = [3, 3, 1].map(n => device.createBuffer({ size: MAX_PARTICLES * n * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }))
 
-const scene = new Float32Array(64)
+const scene = new Float32Array(68)
 const sceneBuffer = device.createBuffer({ size: scene.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
 const shadowMap = device.createTexture({
   size: [2048, 2048], format: 'depth32float',
@@ -46,11 +48,11 @@ const shadowMap = device.createTexture({
 const { VERTEX, FRAGMENT, COMPUTE } = GPUShaderStage
 const sceneLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: VERTEX | FRAGMENT | COMPUTE, buffer: {} }] })
 const shadowLayout = device.createBindGroupLayout({ entries: [
-  { binding: 0, visibility: FRAGMENT, texture: { sampleType: 'depth' } },
-  { binding: 1, visibility: FRAGMENT, sampler: { type: 'comparison' } },
+  { binding: 0, visibility: FRAGMENT | COMPUTE, texture: { sampleType: 'depth' } },
+  { binding: 1, visibility: FRAGMENT | COMPUTE, sampler: { type: 'comparison' } },
 ] })
 const fieldLayout = device.createBindGroupLayout({ entries: [
-  { binding: 0, visibility: FRAGMENT, texture: { viewDimension: '3d' } },
+  { binding: 0, visibility: FRAGMENT | COMPUTE, texture: { viewDimension: '3d' } },
   { binding: 1, visibility: VERTEX | FRAGMENT | COMPUTE, sampler: {} },
   { binding: 2, visibility: VERTEX | FRAGMENT | COMPUTE, texture: {} },
 ] })
@@ -60,6 +62,20 @@ const splatLayout = device.createBindGroupLayout({ entries: [
   { binding: 8, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } },
   { binding: 9, visibility: COMPUTE, buffer: { type: 'storage' } },
 ] })
+const fogLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: FRAGMENT, texture: { viewDimension: '3d' } }] })
+const fogPassLayout = device.createBindGroupLayout({ entries: [
+  { binding: 1, visibility: COMPUTE, texture: { viewDimension: '3d' } },
+  { binding: 2, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } },
+  { binding: 3, visibility: COMPUTE, texture: { viewDimension: '3d' } },
+] })
+const windLayout = device.createBindGroupLayout({ entries: [
+  { binding: 1, visibility: COMPUTE, texture: { viewDimension: '3d' } },
+  { binding: 2, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } },
+  ...[4, 5].map(binding => ({ binding, visibility: COMPUTE, buffer: { type: 'storage' } })),
+] })
+// Only what the wind needs of the particles: a stage may use no more than 8 buffers.
+const particleLayout = device.createBindGroupLayout({ entries: [2, 3].map(binding => ({ binding, visibility: COMPUTE, buffer: { type: 'read-only-storage' } })) })
+const particleGroup = device.createBindGroup({ layout: particleLayout, entries: [2, 3].map((binding, i) => ({ binding, resource: { buffer: particleBuffers[i] } })) })
 const sceneGroup = device.createBindGroup({ layout: sceneLayout, entries: [{ binding: 0, resource: { buffer: sceneBuffer } }] })
 const shadowGroup = device.createBindGroup({ layout: shadowLayout, entries: [
   { binding: 0, resource: shadowMap.createView() },
@@ -89,6 +105,27 @@ function createField(size, shape) {
   }
 }
 
+// The light in the fog and the wind that moves it, this frame's and the last one's, and the sum of the light along the view.
+let fog
+function createFog([width, height]) {
+  fog?.textures.forEach(texture => texture.destroy())
+  fog?.buffers.forEach(buffer => buffer.destroy())
+  const size = [Math.min(256, Math.ceil(FOG[0] * width / height)), FOG[0], FOG[1]]
+  const air = [width, height + SHAFT, DEPTH].map(v => Math.ceil(v / WIND))
+  const textures = [size, size, size, air, air].map(size => device.createTexture({ size, dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }))
+  const buffers = [16, 4].map(bytes => device.createBuffer({ size: air[0] * air[1] * air[2] * bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }))
+  const [a, b, sum, c, d] = textures.map(texture => texture.createView())
+  const pass = (from, to, wind) => device.createBindGroup({ layout: fogPassLayout, entries: [{ binding: 1, resource: from }, { binding: 2, resource: to }, { binding: 3, resource: wind }] })
+  const blow = (from, to) => device.createBindGroup({ layout: windLayout, entries: [{ binding: 1, resource: from }, { binding: 2, resource: to }, ...buffers.map((buffer, i) => ({ binding: 4 + i, resource: { buffer } }))] })
+  fog = {
+    size, air, textures, buffers, turn: 0,
+    wind: [blow(c, d), blow(d, c)],
+    light: [pass(a, b, c), pass(b, a, c)],
+    sum: [pass(b, sum, c), pass(a, sum, c)],
+    read: device.createBindGroup({ layout: fogLayout, entries: [{ binding: 0, resource: sum }] }),
+  }
+}
+
 // ---- pipelines ----
 
 const letterVertices = [{ arrayStride: 24, attributes: [
@@ -102,9 +139,11 @@ const particleVertices = [0, 1].map(shaderLocation => ({
 
 const layout = (...bindGroupLayouts) => device.createPipelineLayout({ bindGroupLayouts })
 
+const visible = layout(sceneLayout, shadowLayout, fieldLayout, fogLayout)
+
 function pipeline(name, buffers = []) {
   return device.createRenderPipeline({
-    layout: layout(sceneLayout, shadowLayout, fieldLayout),
+    layout: visible,
     vertex: { module, entryPoint: name + 'Vertex', buffers },
     fragment: { module, entryPoint: name + 'Fragment', targets: [{ format }] },
     depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: true },
@@ -114,7 +153,7 @@ function pipeline(name, buffers = []) {
 const letterPipeline = pipeline('letter', letterVertices)
 const wallPipeline = pipeline('wall')
 const bloodPipeline = device.createRenderPipeline({
-  layout: layout(sceneLayout, shadowLayout, fieldLayout),
+  layout: visible,
   vertex: { module, entryPoint: 'screenVertex' },
   fragment: { module, entryPoint: 'bloodFragment', targets: [{ format, blend: {
     color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
@@ -125,7 +164,7 @@ const bloodPipeline = device.createRenderPipeline({
 })
 
 const ballPipeline = device.createRenderPipeline({
-  layout: layout(sceneLayout, shadowLayout, fieldLayout),
+  layout: visible,
   vertex: { module, entryPoint: 'ballVertex' },
   fragment: { module, entryPoint: 'ballFragment', targets: [{ format, blend: {
     color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
@@ -160,6 +199,11 @@ const ballShadowPipeline = device.createRenderPipeline({
 })
 const [splatPipeline, ...blurPipelines] = ['splat', 'blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ'].map(entryPoint =>
   device.createComputePipeline({ layout: layout(sceneLayout, splatLayout, fieldLayout), compute: { module, entryPoint } }))
+const [fogLightPipeline, fogSumPipeline] = ['fogLight', 'fogSum'].map(entryPoint =>
+  device.createComputePipeline({ layout: layout(sceneLayout, shadowLayout, fieldLayout, fogPassLayout), compute: { module, entryPoint } }))
+const windPushPipeline = device.createComputePipeline({ layout: layout(sceneLayout, particleLayout, fieldLayout, windLayout), compute: { module, entryPoint: 'windPush' } })
+const [windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline] = ['windBlow', 'windEven', 'windOdd', 'windFlow'].map(entryPoint =>
+  device.createComputePipeline({ layout: layout(sceneLayout, emptyLayout, fieldLayout, windLayout), compute: { module, entryPoint } }))
 
 // ---- simulation ----
 
@@ -191,7 +235,7 @@ setInterval(() => {
 
 // ---- pointer: it carries a ball that the blood bounces off, a click makes it glow ----
 
-const ball = { target: null, at: [0, 0, 0], size: 0, on: false, glow: 0 }
+const ball = { target: null, at: [0, 0, 0], speed: [0, 0, 0], size: 0, on: false, glow: 0 }
 function point(e) {
   ball.target = [(e.clientX / canvas.clientWidth - .5) * scene[40], (.5 - e.clientY / canvas.clientHeight) * scene[41]]
 }
@@ -220,12 +264,16 @@ function moveBall(dt) {
     const letter = distance[Math.round((x / scene[48] + scene[44]) * 8) + Math.round((y / scene[49] + 1) * 8) * size[0]]
     if (letter < near) z = Math.max(z, LETTER_DEPTH / 2 + Math.sqrt(near ** 2 - Math.max(letter, 0) ** 2))
     ;[x, y] = place(z)
-    const ease = ball.size < .05 ? 1 : 1 - Math.exp(-dt * 30)
-    ;[x, y, z].forEach((v, i) => { at[i] += (v - at[i]) * ease })
+    const fresh = ball.size < .05, ease = fresh ? 1 : 1 - Math.exp(-dt * 30)
+    ;[x, y, z].forEach((v, i) => {
+      const move = (v - at[i]) * ease
+      ball.speed[i] = fresh || !dt ? 0 : move / dt
+      at[i] += move
+    })
   }
   worker.postMessage({ ball: target && { at: [...at], radius: (radius + skin) * ball.size } })
   scene[57] = radius * ball.size
-  scene.set([...at, ball.glow], 60)
+  scene.set([...at, ball.glow, ...ball.speed], 60)
 }
 
 // ---- frame ----
@@ -249,6 +297,7 @@ function resize() {
   const aspect = width / height
   const tank = [Math.max(HEIGHT * aspect, MIN_WIDTH), 0, DEPTH]
   tank[1] = tank[0] / aspect
+  createFog(tank)
   const eye = [0, tank[1] / 2, DEPTH / 2 + EYE_DISTANCE]
   const sun = normalize([-.7 / tank[1], 1, 1.15 / tank[1]])
   const letterCenter = [0, 1.22, 0]
@@ -297,6 +346,7 @@ function frame(now) {
   scene[35] = now / 1000
   scene[39] = lamp(now / 1000)
   scene[43] = Math.min(now - last, 100) / 1000
+  scene[67] = (scene[67] + 1) % 1024
   last = now
   moveBall(Math.min(scene[43], .05))
   scene[51] = Math.min(Math.max(performance.timeOrigin + now - blood.at, 0), 34) / 1000
@@ -338,6 +388,40 @@ function frame(now) {
     compute.end()
   }
 
+  fog.turn ^= 1
+  encoder.clearBuffer(fog.buffers[0])
+  const smoke = encoder.beginComputePass()
+  smoke.setBindGroup(0, sceneGroup)
+  smoke.setBindGroup(2, field.solid)
+  smoke.setBindGroup(3, fog.wind[0])
+  if (blood.count) {
+    smoke.setBindGroup(1, particleGroup)
+    smoke.setPipeline(windPushPipeline)
+    smoke.dispatchWorkgroups(Math.ceil(blood.count / 64))
+  }
+  smoke.setBindGroup(1, emptyGroup)
+  const air = fog.air.map(size => Math.ceil(size / 4))
+  smoke.setPipeline(windBlowPipeline)
+  smoke.dispatchWorkgroups(...air)
+  smoke.setBindGroup(3, fog.wind[1])
+  for (let i = 0; i < 4; i++) {
+    smoke.setPipeline(windEvenPipeline)
+    smoke.dispatchWorkgroups(...air)
+    smoke.setPipeline(windOddPipeline)
+    smoke.dispatchWorkgroups(...air)
+  }
+  smoke.setPipeline(windFlowPipeline)
+  smoke.dispatchWorkgroups(...air)
+  smoke.setBindGroup(1, shadowGroup)
+  smoke.setBindGroup(2, field.read)
+  smoke.setBindGroup(3, fog.light[fog.turn])
+  smoke.setPipeline(fogLightPipeline)
+  smoke.dispatchWorkgroups(...fog.size.map((size, i) => Math.ceil(size / [8, 8, 4][i])))
+  smoke.setBindGroup(3, fog.sum[fog.turn])
+  smoke.setPipeline(fogSumPipeline)
+  smoke.dispatchWorkgroups(Math.ceil(fog.size[0] / 8), Math.ceil(fog.size[1] / 8))
+  smoke.end()
+
   const pass = encoder.beginRenderPass({
     colorAttachments: [{
       view: color.createView(), resolveTarget: context.getCurrentTexture().createView({ format }),
@@ -348,6 +432,7 @@ function frame(now) {
   pass.setBindGroup(0, sceneGroup)
   pass.setBindGroup(1, shadowGroup)
   pass.setBindGroup(2, field.read)
+  pass.setBindGroup(3, fog.read)
   pass.setPipeline(letterPipeline)
   pass.setVertexBuffer(0, letterBuffer)
   pass.draw(letter.length / 6)

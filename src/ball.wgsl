@@ -70,13 +70,6 @@ fn glow(p: vec3f, ray: vec3f, pixel: vec2f) -> vec3f {
   return (sum * turn / miss * vec3f(.09, .07, .06) * EMBER * BALL_POWER + through * .8) * scene.ball.w;
 }
 
-// The glow in the smoke between the glass and a point `far` along the ray.
-fn halo(start: vec3f, ray: vec3f, far: f32) -> vec3f {
-  let middle = dot(scene.ball.xyz - start, ray);
-  let miss = max(length(start + ray * middle - scene.ball.xyz), scene.size * .6);
-  return EMBER * BALL_POWER * scene.ball.w * (atan((far - middle) / miss) + atan(middle / miss)) / miss * .011 * (1. - sunk());
-}
-
 fn disk(miss: f32) -> f32 { return smoothstep(scene.size * 1.1, scene.size * .85, miss + .001); }
 
 // The light of the ball in a mirror, when the reflected view passes its middle at the distance miss.
@@ -118,7 +111,7 @@ struct Ball {
   let edge = pow(1. - max(dot(n, -ray), 0.), 4.);
   var steel = shade(front, Surface(vec3f(.05, .047, .045) * (.5 + worn), rough, .25, 1., 0.), v.clip.xy);
   steel += mirror(front, reflect(ray, rough)) * mix(vec3f(.42, .4, .38) * (1. - .5 * worn), vec3f(.8), edge);
-  let cold = develop(air(steel, front, v.clip.xy), front, v.clip.xy).rgb;
+  let cold = develop(air(steel, front, 0.), front, v.clip.xy).rgb;
   let body = mix(cold, 1. - exp(-ember(miss) * 1.7), smoothstep(0., .7, scene.ball.w));
   let clip = scene.viewProj * vec4f(front, 1);
   return Lit(vec4f(mix(around, body, cover), cover), clip.z / clip.w);
