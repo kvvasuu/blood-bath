@@ -2,7 +2,7 @@
 
 A concrete cell, the [pmndrs](https://github.com/pmndrs) logo, and blood that pours in through the grate until the floor is under.
 
-**[Watch it run](https://kvvasuu.github.io/blood-bath/)** in a browser with WebGPU. Move to stir the blood, click to light the ball, and use the slider to choose between 10,000 and 100,000 particles.
+**[Watch it run](https://kvvasuu.github.io/blood-bath/)** in a browser with WebGPU. Move to stir the blood, click to light the ball, and use the slider to choose between 10,000 and 100,000 particles, or up to 50,000 on a phone.
 
 ## What Blood does
 

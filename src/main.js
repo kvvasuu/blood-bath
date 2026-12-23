@@ -47,7 +47,7 @@ const particleBuffer = device.createBuffer({ size: MAX_PARTICLES * 32, usage: GP
 const scene = new Float32Array(68)
 const sceneBuffer = device.createBuffer({ size: scene.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
 const shadowMap = device.createTexture({
-  size: [2048, 2048], format: 'depth32float',
+  size: [1024, 1024], format: 'depth32float',
   usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
 })
 
@@ -477,7 +477,7 @@ function pour() {
 }
 const slider = document.querySelector('input')
 const showCount = () => { slider.nextElementSibling.textContent = slider.valueAsNumber.toLocaleString('en') }
-slider.max = MAX_PARTICLES
+slider.max = handheld ? 50000 : MAX_PARTICLES
 slider.addEventListener('input', () => { showCount(); pour() })
 showCount()
 
