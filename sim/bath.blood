@@ -13,16 +13,16 @@ namespace bath
 
 /// Particles per cell in blood at rest.
 const REST: f32 = 8.0
-/// Samples per cell in the outline map of the letter.
+/// Samples per cell in the outline map of the logo.
 const FINE: f32 = 8.0
-/// The letter stands on the floor with everything below this height, in units of its outline.
-const FOOT: f32 = 0.03
-/// Particles keep this far from the surface of the letter.
+/// Particles keep this far from the surface of the logo, and a little further out it still carries them. Otherwise blood
+/// at rest there would start to fall in every other step.
 const SKIN: f32 = 0.06
-/// Blood within a cell of the letter is drawn to it, by this part of gravity, and slowed down a little.
+const TOUCH: f32 = 0.09
+/// Blood within a cell of the logo is drawn to it, by this part of gravity, and slowed down a little.
 const ADHESION: f32 = 0.47
 const FRICTION: f32 = 2.5
-/// Next to the letter, blood slower than what it gains by falling for this long, in seconds, is held back until it rests.
+/// Next to the logo, blood slower than what it gains by falling for this long, in seconds, is held back until it rests.
 const STICK: f32 = 0.0104
 /// Blood slower than what it gains in this time stops flowing. Real blood does that too, and a pool gets still.
 const YIELD: f32 = 0.00625
@@ -187,44 +187,29 @@ fn places(p: Particles, g: Grid) -> Places {
 @inline(always)
 fn clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
 
-// ---- the letter ----
+// ---- the logo ----
 
-/// Signed distance to a set of closed outlines, negative inside. The edges they stand on do not count, or
-/// blood would be pushed out below them, between the letter and the floor.
+/// Signed distance to the nearest of the boxes the logo is made of, negative inside. Each one is four numbers: left,
+/// bottom, right and top.
 @overflow(wrap)
-fn outline(xy: [f32], loops: [u32], x: f32, y: f32) -> f32 {
+fn outline(boxes: [f32], x: f32, y: f32) -> f32 {
     let nearest: f32 = 1000000.0
-    let inside = false
-    let start: u64 = 0
-    for size in loops {
-        let n = size.to_u64()
-        for i in 0..n {
-            let a = (start + i) * 2
-            let b = (start + (if i + 1 == n { 0 } else { i + 1 })) * 2
-            let ex = xy[b] - xy[a]
-            let ey = xy[b + 1] - xy[a + 1]
-            let px = x - xy[a]
-            let py = y - xy[a + 1]
-            let t = clamp((px * ex + py * ey) / (ex * ex + ey * ey), 0.0, 1.0)
-            let dx = px - ex * t
-            let dy = py - ey * t
-            if xy[a + 1] > FOOT || xy[b + 1] > FOOT { nearest = std.f32.min(nearest, dx * dx + dy * dy) }
-            if (xy[a + 1] > y) != (xy[b + 1] > y) && x < px_at(xy, a, b, y) { inside = !inside }
-        }
-        start += n
+    let at: u64 = 0
+    while at + 4 <= boxes.len() {
+        let dx = std.f32.max(boxes[at] - x, x - boxes[at + 2])
+        let dy = std.f32.max(boxes[at + 1] - y, y - boxes[at + 3])
+        let ox = std.f32.max(dx, 0.0)
+        let oy = std.f32.max(dy, 0.0)
+        nearest = std.f32.min(nearest, (ox * ox + oy * oy).sqrt() + std.f32.min(std.f32.max(dx, dy), 0.0))
+        at += 4
     }
-    let d = nearest.sqrt()
-    if inside { -d } else { d }
+    nearest
 }
 
-fn px_at(xy: [f32], a: u64, b: u64, y: f32) -> f32 {
-    xy[a] + (y - xy[a + 1]) / (xy[b + 1] - xy[a + 1]) * (xy[b] - xy[a])
-}
-
-/// Fills the map of the letter: the distance to its outline in cells, FINE samples per cell.
-/// (cell_x, cell_y) is the size of a cell in the units of the outline, which is centred on x.
-@export("bath_letter") @overflow(wrap)
-pub fn letter(xy: [f32], loops: [u32], mut shape: [f32], nx: u32, ny: u32, cell_x: f32, cell_y: f32) {
+/// Fills the map of the logo: the distance to its outline in cells, FINE samples per cell.
+/// (cell_x, cell_y) is the size of a cell in the units of the boxes, which are centred on x.
+@export("bath_logo") @overflow(wrap)
+pub fn logo(boxes: [f32], mut shape: [f32], nx: u32, ny: u32, cell_x: f32, cell_y: f32) {
     let g = grid(nx, ny, 1u32)
     let row = map_row(g)
     let rows = shape.len() / row
@@ -232,7 +217,7 @@ pub fn letter(xy: [f32], loops: [u32], mut shape: [f32], nx: u32, ny: u32, cell_
         for i in 0..row {
             let x = (i.to_f32() / FINE - g.nx.to_f32() * 0.5) * cell_x
             let y = (j.to_f32() / FINE - 1.0) * cell_y
-            shape[i + j * row] = outline(xy, loops, x, std.f32.max(y, FOOT)) / cell_y
+            shape[i + j * row] = outline(boxes, x, y) / cell_y
         }
     }
 }
@@ -240,11 +225,11 @@ pub fn letter(xy: [f32], loops: [u32], mut shape: [f32], nx: u32, ny: u32, cell_
 @inline(always) @overflow(wrap)
 fn map_row(g: Grid) -> u64 { g.nx * 8 + 1 }
 
-/// The nearest point of the letter for four places: how far it is, negative inside, and the direction away from it.
+/// The nearest point of the logo for four places: how far it is, negative inside, and the direction away from it.
 @derive(Copy)
 struct Near { d: simd<f32, 4>, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
 
-/// The letter is its outline, extruded by `half` to both sides of the middle of the tank.
+/// The logo is its outline, extruded by `half` to both sides of the middle of the tank.
 @inline(always) @overflow(wrap)
 fn nearest(shape: [f32], half: f32, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, g: Grid) -> Near {
     let zero = wide(0.0)
@@ -257,7 +242,7 @@ fn nearest(shape: [f32], half: f32, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f3
     let out = pick(side < zero, wide(-1.0), wide(1.0))
     let deep = side * out - wide(half)
 
-    // Beside the outline, in front of the letter, or around the edge between the two.
+    // Beside the outline, in front of the logo, or around the edge between the two.
     let edge = (flat.value > zero) & (deep > zero)
     let face = deep >= flat.value
     let far = std.simd.f32x4.sqrt(flat.value * flat.value + deep * deep) + wide(0.0000001)
@@ -302,7 +287,7 @@ fn slope(low_ab: simd<f32, 4>, high_ab: simd<f32, 4>, low_cd: simd<f32, 4>, high
     Slope { value: left + along * x, x: along, y: blend(heads(rise_ab, rise_cd), tails(rise_ab, rise_cd), x) }
 }
 
-/// How much of a box around (x, y, z) the letter leaves free, from 0 to 1. A size of 0 makes it a face.
+/// How much of a box around (x, y, z) the logo leaves free, from 0 to 1. A size of 0 makes it a face.
 @overflow(wrap)
 fn free(shape: [f32], half: f32, x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f32, g: Grid) -> f32 {
     let middle = lane(nearest(shape, half, wide(x), wide(y), wide(z), g).d, 0)
@@ -350,8 +335,8 @@ fn past(x: f32, y: f32, z: f32, grate: Grate) -> f32 {
 }
 
 /// Works out what is open: the part of every cell, and of the faces on its lower sides, that is neither
-/// wall nor letter nor grate. Faces buried in the letter stay open a crack, so blood beside them can slide. No more
-/// than that: there is no pressure behind them to push back, and the letter would suck the blood in.
+/// wall nor logo nor grate. Faces buried in the logo stay open a crack, so blood beside them can slide. No more
+/// than that: there is no pressure behind them to push back, and the logo would suck the blood in.
 @export("bath_open") @overflow(wrap)
 pub fn openings(shape: [f32], half: f32, mut open: [f32], mut au: [f32], mut av: [f32], mut aw: [f32], nx: u32, ny: u32, nz: u32, roof: f32, left: f32, right: f32, back: f32, front: f32, bar_y: f32, bar: f32, gap: f32, middle: f32) {
     let g = grid(nx, ny, nz)
@@ -586,7 +571,7 @@ fn strike(x: simd<f32, 4>, y: simd<f32, 4>, dx: simd<f32, 4>, dy: simd<f32, 4>, 
     Strike { hit: hit, t: t, nx: nx / length, ny: ny / length }
 }
 
-/// Motion, gravity, and collisions with the walls, the grate (see `Grate`) and the letter. Gravity only counts from
+/// Motion, gravity, and collisions with the walls, the grate (see `Grate`) and the logo. Gravity only counts from
 /// the next step on, when the pressure has had its say. Otherwise a pool would drop a little and bounce back all the time.
 /// Where the tank is full, every particle has its own height to rest at within the lowest cell. If they all
 /// lay right on the floor, where the flow is 0, nothing would lift them and the pool would sink into itself.
@@ -650,7 +635,7 @@ pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u3
             y = pick(long.hit, wide(bar_y) + long.ny * wide(bar) + vy * rest, y)
         }
 
-        // Most blood is nowhere near the letter: look along z first, that is cheap.
+        // Most blood is nowhere near the logo: look along z first, that is cheap.
         let side = z - wide(g.nz.to_f32() * 0.5)
         if (side * side < wide((half + 1.0) * (half + 1.0))).any() {
             let close = nearest(shape, half, x, y, z, g)
@@ -658,18 +643,17 @@ pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u3
                 let w = std.simd.f32x4.max(one - std.simd.f32x4.max(close.d, zero), zero)
                 let keep = one - wide(FRICTION * dt) * w
                 let stop = w * held / (pace + held)
-                // Only a film clings. In a pool the pull would squeeze the blood against the letter and make it tremble.
+                // Only a film clings. In a pool the pull would squeeze the blood against the logo and make it tremble.
                 let cling = wide(ADHESION * gravity * dt) * w * (one - p.around)
                 vx = (vx - p.vx * stop) * keep - close.x * cling
                 vy = (vy - p.vy * stop) * keep - close.y * cling
                 vz = (vz - p.vz * stop) * keep - close.z * cling
                 // Push out and take away the speed into the surface.
-                let hit = close.d < wide(SKIN)
-                let out = pick(hit, wide(SKIN) - close.d, zero)
+                let out = std.simd.f32x4.max(wide(SKIN) - close.d, zero)
                 x = within(x + close.x * out, lx, hx)
                 y = within(y + close.y * out, ground, top)
                 z = within(z + close.z * out, lz, hz)
-                let into = pick(hit, std.simd.f32x4.min(vx * close.x + vy * close.y + vz * close.z, zero), zero)
+                let into = pick(close.d < wide(TOUCH), std.simd.f32x4.min(vx * close.x + vy * close.y + vz * close.z, zero), zero)
                 vx = vx - close.x * into
                 vy = vy - close.y * into
                 vz = vz - close.z * into
@@ -956,8 +940,8 @@ fn relax(mut push: [f32], list: [u32], blocks: [f32], from: u64, to: u64, h: Hal
     }
 }
 
-/// Faces buried in the letter have no pressure of their own, but blood beside them feels them. They get the
-/// same change as the open faces around them, or gravity would pull blood down along the letter forever.
+/// Faces buried in the logo have no pressure of their own, but blood beside them feels them. They get the
+/// same change as the open faces around them, or gravity would pull blood down along the logo forever.
 @overflow(wrap)
 fn carry(mut field: [f32], area: [f32], g: Grid) {
     let i: u64 = 0
@@ -1102,7 +1086,7 @@ pub fn root(flag: u32) -> u32 {
     let list: [u32; 1] = [0u32]
     let flow: [f32; 1] = [0.0]
     let blood: [f32; 1] = [0.0]
-    letter(parts, list, mut shape, 0u32, 0u32, 1.0, 1.0)
+    logo(parts, mut shape, 0u32, 0u32, 1.0, 1.0)
     openings(shape, 0.0, mut open, mut au, mut av, mut aw, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     pour(mut parts, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
     move_particles(mut parts, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)

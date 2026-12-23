@@ -1,9 +1,10 @@
-import { mesh, DEPTH as LETTER_DEPTH } from './k.js'
+import { BOXES, DEPTH as LOGO_DEPTH } from './logo.js'
 import sceneCode from './scene.wgsl?raw'
 import bloodCode from './blood.wgsl?raw'
 import ballCode from './ball.wgsl?raw'
 import fogCode from './fog.wgsl?raw'
 import hatchCode from './hatch.wgsl?raw'
+import logoCode from './logo.wgsl?raw'
 
 // The glass is the screen: the cell takes its proportions and the camera looks straight at the back wall.
 const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2, SHAFT = .625   // metres, the shaft is the same as in bath.js
@@ -13,6 +14,7 @@ const MAX_PARTICLES = 100000, FINER = 4   // voxels of the surface per cell of t
 const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
 const SAMPLES = 4
 const HATCH_SAMPLES = 128   // for every pixel of the hatch, two in a frame
+const BARE = ['rgba8unorm', 'rgba8unorm', 'rgba8unorm', 'rgba16float'], HATCH_PICTURE = Array(3).fill('rgba16float')   // what is worked out once
 const FOG = [96, 48], WIND = .08   // cells from the floor to the ceiling and from the glass to the back wall, and the size of the cells of moving air
 
 // ---- device ----
@@ -29,13 +31,13 @@ const canvasFormat = navigator.gpu.getPreferredCanvasFormat()
 const format = canvasFormat + '-srgb'
 context.configure({ device, format: canvasFormat, viewFormats: [format] })
 
-const module = device.createShaderModule({ code: [sceneCode, hatchCode, bloodCode, ballCode, fogCode].join('\n') })
+// Left, bottom, right and top of every box, and half the depth of all of them.
+const shapeCode = `const BOX_COUNT = ${BOXES.length};
+const BOXES = array(${BOXES.map(box => `vec4f(${box})`)});
+const LOGO_DEPTH = ${LOGO_DEPTH / 2};`
+const module = device.createShaderModule({ code: [shapeCode, sceneCode, hatchCode, logoCode, bloodCode, ballCode, fogCode].join('\n') })
 
 // ---- resources ----
-
-const letter = mesh()
-const letterBuffer = device.createBuffer({ size: letter.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST })
-device.queue.writeBuffer(letterBuffer, 0, letter)
 
 // The particles, in blocks of four as the simulation has them.
 const particleBuffer = device.createBuffer({ size: MAX_PARTICLES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
@@ -67,7 +69,7 @@ const splatLayout = device.createBindGroupLayout({ entries: [
 const fogLayout = device.createBindGroupLayout({ entries: [
   { binding: 0, visibility: FRAGMENT, texture: { viewDimension: '3d' } },
   ...[6, 7, 8].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })),
-  ...[9, 10, 11, 12].map(binding => ({ binding, visibility: FRAGMENT, texture: { sampleType: 'unfilterable-float' } })),
+  ...[9, 10, 11, 12, 13].map(binding => ({ binding, visibility: FRAGMENT, texture: { sampleType: 'unfilterable-float' } })),
 ] })
 const concreteLayout = device.createBindGroupLayout({ entries: [6, 7].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })) })
 const reachLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: COMPUTE, storageTexture: { format: 'r32float' } }] })
@@ -95,16 +97,16 @@ const nothing = device.createTexture({ size: [1, 1, 1], dimension: '3d', format:
 let field
 function createField(size, shape) {
   field?.texture.destroy()
-  field?.letter.destroy()
+  field?.outline.destroy()
   field?.buffers.forEach(buffer => buffer.destroy())
   const texture = device.createTexture({ size, dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
   const buffers = [0, 1, 2, 3, 4].map(() => device.createBuffer({ size: size[0] * size[1] * size[2] * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }))
-  const letter = device.createTexture({ size: shape.size, format: 'r8snorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST })
-  device.queue.writeTexture({ texture: letter }, Int8Array.from(shape.distance, d => Math.max(-1, Math.min(1, d * 2)) * 127), { bytesPerRow: shape.size[0] }, shape.size)
+  const outline = device.createTexture({ size: shape.size, format: 'r8snorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST })
+  device.queue.writeTexture({ texture: outline }, Int8Array.from(shape.distance, d => Math.max(-1, Math.min(1, d * 2)) * 127), { bytesPerRow: shape.size[0] }, shape.size)
   const storage = [particleBuffer, ...buffers].map((buffer, i) => ({ binding: [2, 4, 5, 6, 7, 9][i], resource: { buffer } }))
-  const solidView = { binding: 2, resource: letter.createView() }, sampler = { binding: 1, resource: linear }
+  const solidView = { binding: 2, resource: outline.createView() }, sampler = { binding: 1, resource: linear }
   field = {
-    size, texture, letter, buffers,
+    size, texture, outline, buffers,
     read: device.createBindGroup({ layout: fieldLayout, entries: [{ binding: 0, resource: texture.createView() }, sampler, solidView] }),
     // The passes that write the field may not read it, so they get another one in its place.
     solid: device.createBindGroup({ layout: fieldLayout, entries: [{ binding: 0, resource: nothing }, sampler, solidView] }),
@@ -129,7 +131,7 @@ function createFog([width, height]) {
     wind: [blow(c, d), blow(d, c)],
     light: [pass(a, b, c), pass(b, a, c)],
     sum: [pass(b, sum, c), pass(a, sum, c)],
-    read: device.createBindGroup({ layout: fogLayout, entries: [{ binding: 0, resource: sum }, ...[...concrete.views, reach.texture.createView(), ...concrete.hatch].map((resource, i) => ({ binding: 6 + i, resource }))] }),
+    read: device.createBindGroup({ layout: fogLayout, entries: [{ binding: 0, resource: sum }, ...[...concrete.views.slice(0, 3), reach.texture.createView(), ...concrete.hatch, concrete.views[3]].map((resource, i) => ({ binding: 6 + i, resource }))] }),
   }
 }
 
@@ -142,10 +144,10 @@ function createConcrete(size) {
   const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
   // The ceiling takes the upper rows of the picture.
   const ceiling = [size[0], Math.ceil(size[1] * DEPTH / (DEPTH + EYE_DISTANCE) / 2)]
-  const textures = [0, 1, 2, 3, 4, 5].map(i => device.createTexture(i < 3 ? { size, format: 'rgba8unorm', usage } : { size: ceiling, format: 'rgba16float', usage }))
+  const textures = [...BARE.map(format => ({ size, format })), ...HATCH_PICTURE.map(format => ({ size: ceiling, format }))].map(texture => device.createTexture({ ...texture, usage }))
   const views = textures.map(texture => texture.createView())
   concrete = {
-    size, textures, views: views.slice(0, 3), hatch: views.slice(3), baked: false, samples: 0,
+    size, textures, views: views.slice(0, 4), hatch: views.slice(4), baked: false, samples: 0,
     read: device.createBindGroup({ layout: concreteLayout, entries: [6, 7].map((binding, i) => ({ binding, resource: views[i] })) }),
   }
   reach?.texture.destroy()
@@ -154,17 +156,12 @@ function createConcrete(size) {
   reach = { blocks, texture, write: device.createBindGroup({ layout: reachLayout, entries: [{ binding: 0, resource: texture.createView() }] }) }
 }
 function bakeConcrete(encoder) {
-  const depth = device.createTexture({ size: concrete.size, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT })
-  const pass = encoder.beginRenderPass({
-    colorAttachments: concrete.views.map(view => ({ view, loadOp: 'clear', storeOp: 'store' })),
-    depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
-  })
+  const pass = encoder.beginRenderPass({ colorAttachments: concrete.views.map(view => ({ view, loadOp: 'clear', storeOp: 'store' })) })
   pass.setBindGroup(0, sceneGroup)
-  pass.setPipeline(letterBakePipeline)
-  pass.setVertexBuffer(0, letterBuffer)
-  pass.draw(letter.length / 6)
   pass.setPipeline(wallBakePipeline)
   pass.draw(30)
+  pass.setPipeline(logoBakePipeline)
+  pass.draw(14, BOXES.length)
   pass.end()
   concrete.baked = true
 }
@@ -186,10 +183,6 @@ function lightHatch(encoder) {
 
 // ---- pipelines ----
 
-const letterVertices = [{ arrayStride: 24, attributes: [
-  { shaderLocation: 0, offset: 0, format: 'float32x3' },
-  { shaderLocation: 1, offset: 12, format: 'float32x3' },
-] }]
 const emptyLayout = device.createBindGroupLayout({ entries: [] })
 const emptyGroup = device.createBindGroup({ layout: emptyLayout, entries: [] })
 const layout = (...bindGroupLayouts) => device.createPipelineLayout({ bindGroupLayouts })
@@ -198,56 +191,55 @@ const over = srcFactor => ({ color: { srcFactor, dstFactor: 'one-minus-src-alpha
 const average = { srcFactor: 'constant', dstFactor: 'one-minus-constant' }
 
 // Into the picture.
-const draw = (name, { buffers = [], blend, topology, depthWriteEnabled = true } = {}) => device.createRenderPipelineAsync({
+const draw = (name, { vertex = name, blend, topology, cullMode, depthWriteEnabled = true } = {}) => device.createRenderPipelineAsync({
   layout: visible,
-  vertex: { module, entryPoint: name + 'Vertex', buffers },
+  vertex: { module, entryPoint: vertex + 'Vertex' },
   fragment: { module, entryPoint: name + 'Fragment', targets: [{ format, blend }] },
-  primitive: { topology },
+  primitive: { topology, cullMode },
   depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled },
   multisample: { count: SAMPLES },
 })
-// Into the three textures of the bare concrete.
-const bake = (name, buffers = []) => device.createRenderPipelineAsync({
+// Into the textures of the bare concrete.
+const bake = (name, primitive) => device.createRenderPipelineAsync({
   layout: layout(sceneLayout),
-  vertex: { module, entryPoint: name + 'Vertex', buffers },
-  fragment: { module, entryPoint: name + 'Bake', targets: Array(3).fill({ format: 'rgba8unorm' }) },
-  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: true },
+  vertex: { module, entryPoint: name + 'Vertex' },
+  fragment: { module, entryPoint: name + 'Bake', targets: BARE.map(format => ({ format })) },
+  primitive,
 })
 // Into the shadow map.
-const shade = (entryPoint, { layouts = [], buffers = [], topology, fragment } = {}) => device.createRenderPipelineAsync({
+const shade = (entryPoint, { layouts = [], fragment } = {}) => device.createRenderPipelineAsync({
   layout: layout(sceneLayout, ...layouts),
-  vertex: { module, entryPoint, buffers },
+  vertex: { module, entryPoint },
   fragment: fragment && { module, entryPoint: fragment, targets: [] },
-  primitive: { topology },
+  primitive: { topology: 'triangle-strip' },
   depthStencil: { format: 'depth32float', depthCompare: 'less', depthWriteEnabled: true },
 })
 const compute = (entryPoints, ...layouts) => entryPoints.map(entryPoint =>
   device.createComputePipelineAsync({ layout: layout(sceneLayout, ...layouts), compute: { module, entryPoint } }))
 
 // All at once. One after the other they would take five seconds on the first visit.
-const topology = 'triangle-strip'
 const [
-  letterBakePipeline, wallBakePipeline, hatchPipeline,
-  letterPipeline, wallPipeline, bloodPipeline, ballPipeline,
+  logoBakePipeline, wallBakePipeline, hatchPipeline,
+  logoPipeline, wallPipeline, bloodPipeline, ballPipeline,
   shadowPipeline, dropPipeline, ballShadowPipeline,
   fogLightPipeline, fogSumPipeline, reachPipeline,
   windPushPipeline, windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline,
   splatPipeline, ...blurPipelines
 ] = await Promise.all([
-  bake('letter', letterVertices),
+  bake('logo', { topology: 'triangle-strip', cullMode: 'back' }),
   bake('wall'),
   device.createRenderPipelineAsync({
     layout: layout(sceneLayout, emptyLayout, emptyLayout, concreteLayout),
     vertex: { module, entryPoint: 'hatchVertex' },
-    fragment: { module, entryPoint: 'hatchFragment', targets: Array(3).fill({ format: 'rgba16float', blend: { color: average, alpha: average } }) },
+    fragment: { module, entryPoint: 'hatchFragment', targets: HATCH_PICTURE.map(format => ({ format, blend: { color: average, alpha: average } })) },
   }),
-  draw('letter', { buffers: letterVertices }),
+  draw('logo', { topology: 'triangle-strip', cullMode: 'back' }),
   draw('wall'),
-  draw('blood', { blend: over('src-alpha') }),
-  draw('ball', { blend: over('one'), topology, depthWriteEnabled: false }),
-  shade('shadowVertex', { buffers: letterVertices }),
-  shade('dropVertex', { layouts: [particleLayout, fieldLayout], topology }),
-  shade('ballShadowVertex', { topology, fragment: 'ballShadowFragment' }),
+  draw('blood', { vertex: 'screen', blend: over('src-alpha') }),
+  draw('ball', { blend: over('one'), topology: 'triangle-strip', depthWriteEnabled: false }),
+  shade('logoShadowVertex'),
+  shade('dropVertex', { layouts: [particleLayout, fieldLayout] }),
+  shade('ballShadowVertex', { fragment: 'ballShadowFragment' }),
   ...compute(['fogLight', 'fogSum'], shadowLayout, fieldLayout, fogPassLayout),
   ...compute(['reach'], reachLayout, fieldLayout),
   ...compute(['windPush'], particleLayout, fieldLayout, windLayout),
@@ -260,7 +252,7 @@ const [
 const status = document.querySelector('output')
 const worker = new Worker(new URL('./bath.js', import.meta.url), { type: 'module' })
 const blood = { id: 0, count: 0, at: 0, ms: 0 }
-let letterMap = null   // distance to the outline of the letter, 8 samples per cell
+let logoMap = null   // distance to the outline of the logo, 8 samples per cell
 
 worker.onerror = e => console.error('simulation:', e.message)
 worker.onmessage = ({ data }) => {
@@ -268,7 +260,7 @@ worker.onmessage = ({ data }) => {
   if (data.shape) {
     const { n, cell, shape } = data
     createField(n.map(cells => (cells - 2) * FINER), shape)
-    letterMap = shape
+    logoMap = shape
     scene.set([n[0] / 2, 1, n[2] / 2, cell[0] * .4, ...cell], 44)
     scene[56] = (n[1] - 2) * cell[1]
     return
@@ -279,9 +271,17 @@ worker.onmessage = ({ data }) => {
   Object.assign(blood, { count, at, ms: blood.ms + (ms - blood.ms) * .05 })
   scene[54] = count
 }
-setInterval(() => {
-  status.textContent = blood.count ? `${blood.count.toLocaleString('en')} particles · ${blood.ms.toFixed(1)} ms a step · Blood → wasm · move to stir, click for light` : ''
-}, 500)
+// Twice a second. It counts the frames that really came.
+let frames = 0, since = performance.now()
+function report(now) {
+  frames++
+  if (now - since < 500) return
+  const text = [`${Math.round(frames / (now - since) * 1000)} fps`]
+  if (blood.count) text.push(`${blood.count.toLocaleString('en')} particles`, `${blood.ms.toFixed(1)} ms a step`, 'Blood → wasm', 'move to stir, click for light')
+  status.textContent = text.join(' · ')
+  frames = 0
+  since = now
+}
 
 // ---- pointer: it carries a ball that the blood bounces off, a click makes it glow ----
 
@@ -299,20 +299,20 @@ function moveBall(dt) {
   const { target, at } = ball, { radius } = BALL, skin = BALL.skin * scene[48], [width, height] = scene.subarray(40)
   ball.size += ((target ? 1 : 0) - ball.size) * (1 - Math.exp(-dt * 12))
   ball.glow += ((target && ball.on ? 1 : 0) - ball.glow) * (1 - Math.exp(-dt * 9))
-  if (target && letterMap) {
+  if (target && logoMap) {
     // It stays behind the pointer and inside the cell.
     const place = z => target.map((v, i) => {
       const room = [width, height][i] / 2 - radius
       return Math.min(room, Math.max(-room, v * (DEPTH / 2 + EYE_DISTANCE - z) / EYE_DISTANCE)) + i * height / 2
     })
-    // Under the surface it comes closer to the glass, or the blood would hide it. In front of the letter it makes way.
+    // Under the surface it comes closer to the glass, or the blood would hide it. In front of the logo it makes way.
     const level = blood.count / 5.7 * scene[48] * scene[49] * scene[50] / (width * DEPTH)
     let z = BALL.z, [x, y] = place(z)
     z += (BALL.deep - z) * step(level + .3, level - .05, y)
     ;[x, y] = place(z)
-    const { size, distance } = letterMap, near = radius + skin
-    const letter = distance[Math.round((x / scene[48] + scene[44]) * 8) + Math.round((y / scene[49] + 1) * 8) * size[0]]
-    if (letter < near) z = Math.max(z, LETTER_DEPTH / 2 + Math.sqrt(near ** 2 - Math.max(letter, 0) ** 2))
+    const { size, distance } = logoMap, near = radius + skin
+    const logo = distance[Math.round((x / scene[48] + scene[44]) * 8) + Math.round((y / scene[49] + 1) * 8) * size[0]]
+    if (logo < near) z = Math.max(z, LOGO_DEPTH / 2 + Math.sqrt(near ** 2 - Math.max(logo, 0) ** 2))
     ;[x, y] = place(z)
     const fresh = ball.size < .05, ease = fresh ? 1 : 1 - Math.exp(-dt * 30)
     ;[x, y, z].forEach((v, i) => {
@@ -350,18 +350,15 @@ function resize() {
   createConcrete([width, height])
   createFog(tank)
   const eye = [0, tank[1] / 2, DEPTH / 2 + EYE_DISTANCE]
-  const sun = normalize([-.7 / tank[1], 1, 1.15 / tank[1]])
-  const letterCenter = [0, 1.22, 0]
+  const sun = normalize([-.35 / tank[1], 1, .58 / (tank[1] - .8)])   // it reaches the front of the logo down to 80 cm above the floor
+  const middle = [0, 1.13, 0]   // of the logo
   scene.set(multiply(perspective(2 * EYE_DISTANCE / tank[1], aspect, .1, 20), lookAt(eye, [0, eye[1], 0])), 0)
-  scene.set(multiply(orthographic(1.7, .1, 12), lookAt(letterCenter.map((v, i) => v + sun[i] * 6), letterCenter)), 16)
+  scene.set(multiply(orthographic(1.7, .1, 12), lookAt(middle.map((v, i) => v + sun[i] * 6), middle)), 16)
   scene.set(eye, 32)
   scene.set(sun, 36)
   scene.set(tank, 40)
 
-  const hatch = [0, 2].map((axis, i) => {
-    const free = tank[axis] / 2 - HATCH[i] - .06
-    return Math.min(free, Math.max(-free, sun[axis] / sun[1] * (tank[1] - 1.5)))
-  })
+  const hatch = [0, DEPTH / 2 - HATCH[1] - .06]   // in the middle, and as far in front as it can be
   scene.set(hatch, 52)
   scene[55] = height
   scene[56] = tank[1]
@@ -375,7 +372,7 @@ function pour() {
   blood.id++
   blood.count = 0
   createField([1, 1, 1], { size: [1, 1], distance: [0] })
-  letterMap = null
+  logoMap = null
   clearTimeout(restart)
   restart = setTimeout(() => worker.postMessage({ ...room, particles: slider.valueAsNumber, id: blood.id }), 200)
 }
@@ -393,6 +390,7 @@ function lamp(t) {
 }
 
 function frame(now) {
+  report(now)
   resize()
   scene[35] = now / 1000
   scene[39] = lamp(now / 1000)
@@ -411,8 +409,7 @@ function frame(now) {
   } })
   shadow.setPipeline(shadowPipeline)
   shadow.setBindGroup(0, sceneGroup)
-  shadow.setVertexBuffer(0, letterBuffer)
-  shadow.draw(letter.length / 6)
+  shadow.draw(14, BOXES.length)
   if (ball.size > .02) {
     shadow.setPipeline(ballShadowPipeline)
     shadow.draw(4)
@@ -490,9 +487,8 @@ function frame(now) {
   pass.setBindGroup(1, shadowGroup)
   pass.setBindGroup(2, field.read)
   pass.setBindGroup(3, fog.read)
-  pass.setPipeline(letterPipeline)
-  pass.setVertexBuffer(0, letterBuffer)
-  pass.draw(letter.length / 6)
+  pass.setPipeline(logoPipeline)
+  pass.draw(14, BOXES.length)
   pass.setPipeline(wallPipeline)
   pass.draw(30)
   if (blood.count) {

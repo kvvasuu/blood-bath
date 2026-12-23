@@ -89,7 +89,7 @@ fn pushAt(at: vec3i, size: vec3i) -> vec4f {
   v = mix(v, blood.xyz, 1. - exp(-dt * 14. * blood.w));
   let near = smoothstep(scene.size * 3., scene.size, distance(p, scene.ball.xyz)) * step(.02, scene.size);
   v = mix(v, scene.push, near * (1. - exp(-dt * 25.)));
-  v = clamp(v, vec3f(-4), vec3f(4)) * smoothstep(-.05, .03, toLetter(p));
+  v = clamp(v, vec3f(-4), vec3f(4)) * smoothstep(-.05, .03, toLogo(p));
 
   // Left alone, the fog settles again as a layer that creeps over the floor and rises with the blood.
   let creep = noise(p * vec3f(1.3, 2.2, 1.3) + vec3f(scene.time * .11, scene.time * -.04, 0)) * .65
@@ -137,7 +137,7 @@ fn solve(id: vec3u, half: i32) {
 
 // ---- light in the fog ----
 
-// The light of the ball at p. The letter and the blood throw shadows into the fog.
+// The light of the ball at p. The logo and the blood throw shadows into the fog.
 fn fogBall(p: vec3f, jitter: f32) -> vec3f {
   if (scene.ball.w < .01) { return vec3f(0); }
   let way = p - scene.ball.xyz;
@@ -149,7 +149,7 @@ fn fogBall(p: vec3f, jitter: f32) -> vec3f {
     // Closer together near the ball, where blood weighs most.
     let a = (f32(i) + jitter) / f32(FOG_STEPS);
     let q = scene.ball.xyz + way / max(far, 1e-4) * (scene.size + room * a * a);
-    clear = min(clear, smoothstep(-.02, .03, toLetter(q)));
+    clear = min(clear, smoothstep(-.02, .03, toLogo(q)));
     blood += smoothstep(LEVEL * .9, LEVEL * 1.2, density(q)) * room * 2. * a / f32(FOG_STEPS);
   }
   return EMBER * BALL_POWER * scene.ball.w * clear * exp(-THICK * blood) * 1.8 / (far * far + .06);

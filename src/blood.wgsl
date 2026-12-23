@@ -43,9 +43,9 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let around = particles[id.x / 4].around[id.x % 4];
   let spin = particles[id.x / 4].own[id.x % 4] * 6.2832;
   let size = vec3i(textureDimensions(fieldOut));
-  // Blood clings to the letter: close to it, it lies down on the surface and spreads out there.
+  // Blood clings to the logo: close to it, it lies down on the surface and spreads out there.
   let here = world(p, v);
-  var near = letterAt(here);
+  var near = nearLogo(here);
   var film = smoothstep(1.04, .4, near.w / scene.cell.x);
   // Single drops do the same on the walls, instead of rolling down as beads.
   let thin = smoothstep(.6, .2, around);
@@ -139,9 +139,9 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let stain = max(run * (1. - scene.dt * .015), smoothstep(LEVEL * .3, LEVEL * 3., sharp));
   stains[here] = stain;
 
-  // Smooth where there is much blood, sharp in thin strands and on the letter.
+  // Smooth where there is much blood, sharp in thin strands and on the logo.
   let p = ((vec3f(at) + .5) / vec3f(size) - vec3f(.5, 0, .5)) * vec3f(scene.tank.x, scene.top, scene.tank.z);
-  let skin = smoothstep(.8, .24, toLetter(p) / scene.cell.x);
+  let skin = smoothstep(.8, .24, toLogo(p) / scene.cell.x);
   let sum = max(soft * (1. - skin), sharp * mix(.8, 1., skin));
   // The logarithm of a blurred drop is a round parabola. Interpolated, it stays round, the density itself does not.
   let level = LEVEL * max(1. + .25 * log(max(sum, 1e-6) / LEVEL), 0.);
@@ -152,8 +152,8 @@ fn index(at: vec3i, size: vec3i) -> i32 {
 @vertex fn dropVertex(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> @builtin(position) vec4f {
   let q = world(placeOf(n), speedOf(n));
   let turn = array(0., 1., 5., 2., 4., 3.)[i] * 1.0472;
-  // The film on the letter has no thickness that could throw a shadow.
-  let at = vec2f(cos(turn), sin(turn)) * 1.1 * step(.07, toLetter(q));
+  // The film on the logo has no thickness that could throw a shadow.
+  let at = vec2f(cos(turn), sin(turn)) * 1.1 * step(.07, toLogo(q));
   let clip = scene.sunProj * vec4f(q, 1);
   return vec4f(clip.xy + at * scene.radius / 1.7, clip.z + .008, 1);
 }
@@ -201,12 +201,12 @@ fn mirror(p: vec3f, r: vec3f) -> vec3f {
   if (p.y > scene.tank.y - .03) { return LAMP * scene.lamp * mix(.03, 1.2, smoothstep(-.2, .9, r.y)); }
   let far = (sign(r) * half - (p - vec3f(0, half.y, 0))) / r;
   let t = min(far.x, min(far.y, far.z));
-  // Other blood dims it softly, the letter shows as a dark shape with its lit and its bloody parts.
+  // Other blood dims it softly, the logo shows as a dark shape with its lit and its bloody parts.
   var s = .08;
   var clear = 1.;
   for (var i = 0; i < 16 && s < t; i++) {
     let q = p + r * s;
-    let away = toLetter(q);
+    let away = toLogo(q);
     clear = min(clear, 1. - smoothstep(LEVEL * 1.05, LEVEL * 1.32, density(q)));
     if (away < .012 && s > .1) {
       let skin = mix(vec3f(.33), vec3f(.05, .001, .001), smoothstep(.2, .6, fieldAt(q).y));
@@ -238,15 +238,6 @@ fn barred(p: vec3f, ray: vec3f, t: f32) -> f32 {
     if (long.at < t) { hidden = max(hidden, long.cover); }
   }
   return hidden;
-}
-
-struct Screen {
-  @builtin(position) clip: vec4f,
-  @location(0) at: vec2f,
-}
-@vertex fn bloodVertex(@builtin(vertex_index) i: u32) -> Screen {
-  let at = vec2f(f32(i & 1), f32(i >> 1)) * 4. - 1.;
-  return Screen(vec4f(at, 0, 1), at);
 }
 
 // The way of the view from the glass until it leaves the cell. It may go on up the shaft, through an opening that is
@@ -310,7 +301,7 @@ fn meet(start: vec3f, ray: vec3f, first: f32, far: f32) -> vec2f {
     let at = start + ray * t;
     here = density(at);
     if (here > closest.y) { closest = vec2f(t, here); }
-    if (here >= LEVEL || t >= far || (abs(at.z) < LETTER_DEPTH && toLetter(at) < -voxel)) { break; }
+    if (here >= LEVEL || t >= far || (abs(at.z) < LOGO_DEPTH && toLogo(at) < -voxel)) { break; }
   }
   if (closest.y < LEVEL * .8) { return vec2f(far, 0); }
   let missed = here < LEVEL;
@@ -387,7 +378,7 @@ struct Lit {
   // Thin blood is bright red, deep blood nearly black, and strong light shines through the edges.
   let deep = depthAlong(p, normalize(ray - n));
   let albedo = mix(vec3f(.04, .0005, .0003), vec3f(.06, .0008, .0004), exp(-deep * 15.));
-  var color = shade(p, Surface(albedo, n, 0., 1., .045), v.clip.xy);
+  var color = shade(p, Surface(albedo, n, 0., 1., 1., .045), v.clip.xy);
   var lit = beam(p);
   if (lit > 0.) {
     let q = sunSpace(p + scene.sun * .22);

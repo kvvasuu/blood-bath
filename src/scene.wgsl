@@ -28,7 +28,7 @@ struct Scene {
 @group(1) @binding(1) var shadowSampler: sampler_comparison;
 @group(2) @binding(0) var field: texture_3d<f32>;       // x: density of the blood, y: stains it left
 @group(2) @binding(1) var fieldSampler: sampler;
-@group(2) @binding(2) var outline: texture_2d<f32>;     // distance to the outline of the letter, 1 is half a metre
+@group(2) @binding(2) var outline: texture_2d<f32>;     // distance to the outline of the logo, 1 is half a metre
 
 const LAMP = vec3f(.88, 1., .94);         // cold, slightly sick
 const HATCH = vec2f(1.15, .62);           // half size of the opening in the ceiling
@@ -37,7 +37,6 @@ const BAR = .034;                         // radius of a bar
 const BAR_RISE = .13;                     // how far up the shaft the bars sit
 const SHAFT = 6.;                         // light in the beam
 const SKY = 2.2;                          // light that the hatch spreads through the whole cell
-const LETTER_DEPTH = .253;                // half
 
 // ---- noise ----
 
@@ -74,6 +73,28 @@ fn fbm(p: vec3f, octaves: i32) -> f32 {
     q = TURN * q * 2.03 + 17.;
   }
   return sum;
+}
+
+// Points on a ball around the origin, evenly spread for pairs of numbers from 0 to 1.
+fn sphere(u: vec2f) -> vec3f {
+  let y = u.x * 2. - 1.;
+  return vec3f(sqrt(1. - y * y) * vec2f(cos(u.y * 6.2832), sin(u.y * 6.2832)), y);
+}
+
+// ---- the view ----
+
+// The whole picture.
+struct Screen {
+  @builtin(position) clip: vec4f,
+  @location(0) at: vec2f,
+}
+@vertex fn screenVertex(@builtin(vertex_index) i: u32) -> Screen {
+  let at = vec2f(f32(i & 1), f32(i >> 1)) * 4. - 1.;
+  return Screen(vec4f(at, 0, 1), at);
+}
+// Where a pixel lies on the glass.
+fn glass(pixel: vec2f) -> vec3f {
+  return vec3f(vec2f(pixel.x, -pixel.y) * scene.tank.y / scene.pixels + vec2f(-scene.tank.x * .5, scene.tank.y), scene.tank.z * .5);
 }
 
 // ---- light ----
@@ -141,6 +162,7 @@ struct Surface {
   normal: vec3f,
   gloss: f32,
   open: f32,        // ambient occlusion
+  sky: f32,         // how much of the light from the hatch gets there past the logo
   glow: f32,        // light from the ball that comes through from behind, only blood has it
 }
 
@@ -148,13 +170,13 @@ fn fieldAt(p: vec3f) -> vec2f {
   return textureSampleLevel(field, fieldSampler, p / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5), 0).xy;
 }
 
-// The nearest point of the letter: the direction away from it, and the distance, negative inside.
-fn letterAt(p: vec3f) -> vec4f {
+// The nearest point of the logo: the direction away from it, and the distance, negative inside.
+fn nearLogo(p: vec3f) -> vec4f {
   let size = vec2f(textureDimensions(outline));
   let at = ((p.xy / scene.cell.xy + scene.origin.xy) * 8. + .5) / size;
   let e = 1.5 / size;
   let flat = textureSampleLevel(outline, fieldSampler, at, 0).x * .5;
-  let deep = abs(p.z) - LETTER_DEPTH;
+  let deep = abs(p.z) - LOGO_DEPTH;
   if (flat < 0. && deep > flat) { return vec4f(0, 0, sign(p.z), deep); }
   let side = vec2f(
     textureSampleLevel(outline, fieldSampler, at + vec2f(e.x, 0), 0).x - textureSampleLevel(outline, fieldSampler, at - vec2f(e.x, 0), 0).x,
@@ -164,9 +186,9 @@ fn letterAt(p: vec3f) -> vec4f {
   let d = length(vec2f(flat, deep));
   return vec4f(vec3f(n * flat, sign(p.z) * deep) / max(d, 1e-4), d);
 }
-fn toLetter(p: vec3f) -> f32 {
+fn toLogo(p: vec3f) -> f32 {
   let at = ((p.xy / scene.cell.xy + scene.origin.xy) * 8. + .5) / vec2f(textureDimensions(outline));
-  let d = vec2f(textureSampleLevel(outline, fieldSampler, at, 0).x * .5, abs(p.z) - LETTER_DEPTH);
+  let d = vec2f(textureSampleLevel(outline, fieldSampler, at, 0).x * .5, abs(p.z) - LOGO_DEPTH);
   return length(max(d, vec2f(0))) + min(max(d.x, d.y), 0.);
 }
 
@@ -185,7 +207,7 @@ fn stained(s: Surface, stain: f32, n: vec3f, way: vec4f) -> Surface {
   let film = smoothstep(.0, .3, stain - runs * .95);
   let thick = smoothstep(.1, .7, stain - runs);
   let red = mix(vec3f(.062, .0011, .0006), vec3f(.042, .0007, .0004), thick);
-  return Surface(mix(s.albedo, red * (.6 + s.albedo * 1.6), film), normalize(mix(s.normal, n, film * .4)), mix(s.gloss, .07, film), s.open, s.glow);
+  return Surface(mix(s.albedo, red * (.6 + s.albedo * 1.6), film), normalize(mix(s.normal, n, film * .4)), mix(s.gloss, .07, film), s.open, s.sky, s.glow);
 }
 
 fn shade(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
@@ -209,7 +231,7 @@ fn dusk(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
   // The hatch is a window: everything that faces it gets some of its light.
   let window = vec3f(scene.hatch.x, scene.tank.y + .1, scene.hatch.y) - p;
   let to = normalize(window);
-  light += LAMP * SKY * (max(dot(s.normal, to), 0.) * .8 + .2) * max(to.y + .1, 0.) / (.6 + dot(window, window) * .45) * scene.lamp * s.open;
+  light += LAMP * SKY * (max(dot(s.normal, to), 0.) * .8 + .2) * max(to.y + .1, 0.) / (.6 + dot(window, window) * .45) * scene.lamp * s.open * s.sky;
 
   let sheen = pow(max(dot(reflect(-view, s.normal), normalize(vec3f(scene.hatch.x, scene.tank.y, scene.hatch.y) - p)), 0.), 24.) * scene.lamp * .35;
   let ball = ballAt(p + s.normal * .03, pixel);
@@ -217,7 +239,7 @@ fn dusk(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
   light += ball * (max(dot(s.normal, at), 0.) * .92 + .08 * s.open);
   let spark = pow(max(dot(s.normal, normalize(view + at)), 0.), 40.) * 2.;
 
-  return s.albedo * light + LAMP * sheen * s.open * s.gloss + ball * (spark * s.gloss + s.glow * vec3f(1., .02, .014));
+  return s.albedo * light + LAMP * sheen * s.open * s.sky * s.gloss + ball * (spark * s.gloss + s.glow * vec3f(1., .02, .014));
 }
 
 // Film: vignette, tone curve and grain.
@@ -276,73 +298,41 @@ fn bend(n: vec3f, slope: vec3f) -> vec3f {
 
 struct Baked {
   @location(0) tone: vec4f,       // albedo, and how wet the floor is
-  @location(1) slope: vec4f,      // how the relief bends the surface, and which surface it is
+  @location(1) turn: vec4f,       // how the relief bends a wall, or which way the logo faces, and which of them it is
   @location(2) way: vec4f,        // where blood runs: a ragged offset, and the height of its rivulets
+  // The z of the logo, how open the place is, how much light from the hatch the logo leaves it, and the samples of the
+  // pixel that the logo covers.
+  @location(3) place: vec4f,
 }
 @group(3) @binding(6) var bakedTone: texture_2d<f32>;
-@group(3) @binding(7) var bakedSlope: texture_2d<f32>;
+@group(3) @binding(7) var bakedTurn: texture_2d<f32>;
 @group(3) @binding(8) var bakedWay: texture_2d<f32>;
+@group(3) @binding(13) var bakedPlace: texture_2d<f32>;
 // What the view sees up in the hatch.
 @group(3) @binding(10) var hatchGlow: texture_2d<f32>;
 @group(3) @binding(11) var hatchBody: texture_2d<f32>;
 @group(3) @binding(12) var hatchTurn: texture_2d<f32>;
 
 // Square roots, because eight bits are few for something this dark and this flat.
-// Which way a wall faces tells it from the others and from the letter, which has no n here.
+// Which way a wall faces tells it from the others and from the logo, which has no n here.
 fn kind(n: vec3f) -> f32 { return dot(n, vec3f(1, 2, 3)) / 8. + .5; }
 
-fn bake(p: vec3f, n: vec3f, albedo: vec3f, slope: vec3f, wet: f32) -> Baked {
+fn bake(p: vec3f, albedo: vec3f, turn: vec4f, wet: f32, place: vec4f) -> Baked {
   let ragged = vec3f(noise(p * 13.), noise(p * vec3f(9., 4., 9.) + 5.), noise(p * 13. + 9.));
   let runs = fbm(vec3f(p.x * 11., p.y * .9, p.z * 11.) + 40., 3) + (fbm(p * vec3f(34., 12., 34.), 2) - .37) * .3;
-  return Baked(vec4f(sqrt(albedo), wet), vec4f(sign(slope) * sqrt(min(abs(slope) * .5, vec3f(1))) * .5 + .5, kind(n)), vec4f(ragged, (runs + .2) / 1.3));
+  return Baked(vec4f(sqrt(albedo), wet), turn, vec4f(ragged, (runs + .2) / 1.3), place);
 }
 const BESIDE = array(vec2i(0), vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1), vec2i(0));
 fn baked(pixel: vec2f, n: vec3f) -> Baked {
   // On an edge a pixel shows two surfaces and only one of them is baked. The other one asks the pixels beside it.
   var at = vec2i(pixel);
-  var slope = textureLoad(bakedSlope, at, 0);
-  for (var i = 1; i < 6 && abs(slope.a - kind(n)) > .05; i++) {
+  var turn = textureLoad(bakedTurn, at, 0);
+  for (var i = 1; i < 6 && abs(turn.a - kind(n)) > .05; i++) {
     at = vec2i(pixel) + BESIDE[i];
-    slope = textureLoad(bakedSlope, at, 0);
+    turn = textureLoad(bakedTurn, at, 0);
   }
   let tone = textureLoad(bakedTone, at, 0);
-  let bent = slope.xyz * 2. - 1.;
-  return Baked(vec4f(tone.rgb * tone.rgb, tone.a), vec4f(bent * abs(bent) * 2., 0), textureLoad(bakedWay, at, 0));
-}
-
-// ---- letter ----
-
-struct Letter {
-  @builtin(position) clip: vec4f,
-  @location(0) p: vec3f,
-  @location(1) @interpolate(flat) n: vec3f,
-}
-
-@vertex fn letterVertex(@location(0) p: vec3f, @location(1) n: vec3f) -> Letter {
-  return Letter(scene.viewProj * vec4f(p, 1), p, n);
-}
-
-@vertex fn shadowVertex(@location(0) p: vec3f) -> @builtin(position) vec4f {
-  return scene.sunProj * vec4f(p, 1);
-}
-
-@fragment fn letterBake(v: Letter) -> Baked {
-  let e = max(length(fwidth(v.p)) * .5, .0015);
-  var slope = vec3f(-relief(v.p));
-  for (var i = 0; i < 3; i++) { slope[i] += relief(v.p + e * vec3f(vec3(i) == vec3(0, 1, 2))); }
-
-  // Water that ran down the faces, and worn, paler edges.
-  let runs = smoothstep(.5, .8, fbm(vec3f(v.p.x * 8., v.p.y * .6, v.p.z * 8.), 3));
-  let worn = f32(abs(v.n.z) > .05 && abs(v.n.z) < .95) * smoothstep(.35, .6, noise(v.p * 17.));
-  let albedo = vec3f(.33) * tone(v.p * 1.4 + 20.) * (1. - .45 * runs) * (1. + .35 * worn);
-  return bake(v.p, vec3f(0), albedo, slope / e, 0.);
-}
-
-@fragment fn letterFragment(v: Letter) -> @location(0) vec4f {
-  let b = baked(v.clip.xy, vec3f(0));
-  let open = mix(.6, 1., smoothstep(0., .9, v.p.y));
-  let s = stained(Surface(b.tone.rgb, bend(v.n, b.slope.xyz), .03, open, 0.), stainAt(v.p, v.n, b.way), v.n, b.way);
-  return develop(air(shade(v.p, s, v.clip.xy), v.p, bloody(s)), v.p, v.clip.xy);
+  return Baked(vec4f(tone.rgb * tone.rgb, tone.a), turn * 2. - 1., textureLoad(bakedWay, at, 0), textureLoad(bakedPlace, at, 0));
 }
 
 // ---- cell: back, left, right, floor, ceiling ----
@@ -448,7 +438,11 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
   var slope = vec3f(-wallRelief(p, n));
   for (var i = 0; i < 3; i++) { slope[i] += wallRelief(p + e * vec3f(vec3(i) == vec3(0, 1, 2)), n); }
   let puddle = smoothstep(.42, .6, fbm(p * vec3f(1.7, 1, 1.7) + 3., 3)) * f32(v.n.y > .5);
-  return bake(p, v.n, .27 * wallTone(p, n) * mix(vec3f(1), vec3f(.5, .27, .15), rust * .7), slope / e, puddle);
+  slope /= e;
+  let turn = vec4f(sign(slope) * sqrt(min(abs(slope) * .5, vec3f(1))) * .5 + .5, kind(v.n));
+  // Right beside the logo hardly any light gets in.
+  let open = openAt(v.p, v.n) * (1. - .6 * exp(-22. * max(boxes(v.p), 0.)));
+  return bake(p, .27 * wallTone(p, n) * mix(vec3f(1), vec3f(.5, .27, .15), rust * .7), turn, puddle, vec4f(0, open, 0));
 }
 
 @fragment fn wallFragment(v: Wall) -> @location(0) vec4f {
@@ -461,16 +455,16 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
   let share = up.glow.a;
   var color = vec3f(0);
   var red = 0.;
-  // Corners are dark, and so is the floor under the letter.
+  // Corners are dark, and so is everything close to the logo.
   let size = scene.tank;
   let near = vec3f(size.x * .5 - abs(v.p.x), min(v.p.y, size.y - v.p.y), v.p.z + size.z * .5) + abs(v.n) * 9.;
   var open = (1. - .6 * exp(-near.x * 3.)) * (1. - .6 * exp(-near.y * 3.)) * (1. - .6 * exp(-near.z * 3.));
-  let foot = length(max(abs(v.p.xz) - vec2f(.9, .2), vec2f(0)));
-  open *= 1. - .6 * exp(-foot * 4.) * f32(v.n.y > .5);
+  open *= b.place.y;
+  let sky = b.place.z;
   if (share < 1.) {
     let puddle = b.tone.a * f32(v.n.y > .5);
-    let normal = normalize(mix(bend(v.n, b.slope.xyz), v.n, puddle * .9));
-    let s = stained(Surface(b.tone.rgb * mix(1., .45, puddle), normal, mix(.03, .5, puddle), open, 0.), stainAt(v.p, v.n, b.way), v.n, b.way);
+    let normal = normalize(mix(bend(v.n, b.turn.xyz * abs(b.turn.xyz) * 2.), v.n, puddle * .9));
+    let s = stained(Surface(b.tone.rgb * mix(1., .45, puddle), normal, mix(.03, .5, puddle), open, sky, 0.), stainAt(v.p, v.n, b.way), v.n, b.way);
     color = shade(v.p, s, v.clip.xy);
     red = bloody(s);
   }
@@ -483,13 +477,13 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
     let bar = up.body.a / share;
     let p = v.p + ray * up.turn.w / share;
     let wall = shaftAt(v.p);
-    let clean = Surface(bare, n, .03, open, 0.);
+    let clean = Surface(bare, n, .03, open, 1., 0.);
     var s = stained(clean, stainAt(v.p + ray * wall, n, b.way), n, b.way);
     if (bar > 0.) {
       let near = v.p + ray * clamp((up.turn.w / share - wall * (1. - bar)) / bar, 0., wall);
       let way = vec4f(noise(near * 38.), noise(near * 38. + 5.), noise(near * 38. + 9.), noise(near * 55.));
       let on = stained(clean, stainAt(near, n, way), n, way);
-      s = Surface(mix(s.albedo, on.albedo, bar), mix(s.normal, on.normal, bar), mix(s.gloss, on.gloss, bar), open, 0.);
+      s = Surface(mix(s.albedo, on.albedo, bar), mix(s.normal, on.normal, bar), mix(s.gloss, on.gloss, bar), open, 1., 0.);
     }
     color = mix(color, dusk(p, s, v.clip.xy), share);
     red = mix(red, bloody(s), share);

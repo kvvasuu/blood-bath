@@ -1,14 +1,14 @@
 // Runs the Blood simulation (sim/bath.blood) in a worker, 60 steps a second, and posts the particles.
 // It only steps while the page hands buffers back, so a hidden tab costs nothing.
-import { LOOPS, XY, DEPTH } from './k.js'
+import { BOXES, DEPTH } from './logo.js'
 import wasm from './bath.wasm?url'
 
-const VOLUME = 4.88, LEVEL = .8, SHAFT = .625, STEP = 1 / 60   // m³ of blood, how deep it may get, and the way above the ceiling
+const VOLUME = 3.3, LEVEL = .45, SHAFT = .625, STEP = 1 / 60   // m³ of blood, how deep it may get, and the way above the ceiling
 const GRAVITY = 12, ROUNDS = 20, STIFFNESS = 12, REST = 8, FINE = 8
 const SORT = 64   // steps
 const FLIP = .96, PULL = .5   // thicker blood: less FLIP, it is for 20,000 particles; streams that hold together better: more PULL
 const BOUNCE = .35, DRAG = { radius: .34, grip: .7 }   // how hard blood bounces off the ball, and how much of it comes along
-const POUR = { right: .6, left: -.8, pace: .6, z: .3, radius: .17, speed: 2.8, delay: 2 }   // it wanders between right and left, half on the letter, half in front of it
+const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .17, speed: 2.8, delay: 2 }   // it wanders between right and left, half on the logo, half in front of it
 
 const module = fetch(wasm).then(r => r.arrayBuffer()).then(b => WebAssembly.compile(b))
 let ball = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
@@ -48,19 +48,18 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
     return at
   }
   const map = [n[0] * FINE + 1, n[1] * FINE + 1], area = map[0] * map[1]
-  const shape = alloc(area), xy = alloc(XY.length), loops = alloc(LOOPS.length), scratch = alloc(length)
+  const shape = alloc(area), boxes = alloc(BOXES.length * 4), scratch = alloc(length)
   let parts = alloc(particles * 8), sorted = alloc(particles * 8)
   const [open, au, av, aw, open1, au1, av1, aw1, moved, full, density, flow] = Array.from({ length: 12 }, () => alloc(length))
   const [u, v, w] = [0, 1, 2].map(() => alloc(faces))
   const push = alloc(half), blood = alloc(half), list = alloc(blocks * 3), block = alloc(blocks * 28)
-  new Float32Array(wasm.memory.buffer, xy, XY.length).set(XY)
-  new Uint32Array(wasm.memory.buffer, loops, LOOPS.length).set(LOOPS)
+  new Float32Array(wasm.memory.buffer, boxes, BOXES.length * 4).set(BOXES.flat())
   const [left, right] = [-1, 1].map(side => n[0] / 2 + (hatch.x + side * hatch.width) / cell[0])
   const [back, front] = [-1, 1].map(side => n[2] / 2 + (hatch.z + side * hatch.depth) / cell[2])
   const shaft = [roof, left, right, back, front]
   const grate = [roof + bars.rise / cell[1], bars.radius * 1.3 / cell[0], bars.gap / cell[0], n[0] / 2 + hatch.x / cell[0]]
   const thick = DEPTH / 2 / cell[2]
-  wasm.bath_letter(xy, XY.length, loops, LOOPS.length, shape, area, n[0], n[1], cell[0], cell[1])
+  wasm.bath_logo(boxes, BOXES.length * 4, shape, area, n[0], n[1], cell[0], cell[1])
   wasm.bath_open(shape, area, thick, open, length, au, length, av, length, aw, length, ...n, ...shaft, ...grate)
 
   const speed = POUR.speed / cell[1]

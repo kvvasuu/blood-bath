@@ -79,8 +79,7 @@ struct Sample {
   let pixel = v.clip.xy + fract(first.xy + f32(v.id) * vec2f(.7549, .5698)) * 1.2 - .6;
 
   // The view passes the ceiling and goes on until it meets something.
-  let on = vec3f(vec2f(pixel.x, -pixel.y) * scene.tank.y / scene.pixels + vec2f(-scene.tank.x * .5, scene.tank.y), scene.tank.z * .5);
-  let ray = normalize(on - scene.eye);
+  let ray = normalize(glass(pixel) - scene.eye);
   let p = scene.eye + ray * (scene.tank.y - scene.eye.y) / ray.y;
   if (beside(p) > .2) { discard; }
   // Something as bright as the shaft glows a little over what is dark in front of it and beside it.
@@ -114,7 +113,7 @@ struct Sample {
     mirror = (.003 + .11 * pow(1. - max(dot(n, -ray), 0.), 5.)) * smoothstep(.65, .4, rust);
   } else {
     let tone = textureLoad(bakedTone, vec2i(pixel), 0).rgb;
-    let slope = textureLoad(bakedSlope, vec2i(pixel), 0).xyz * 2. - 1.;
+    let slope = textureLoad(bakedTurn, vec2i(pixel), 0).xyz * 2. - 1.;
     albedo = tone * tone;
     n = bend(n, slope * abs(slope) * 2.);
   }
@@ -124,8 +123,7 @@ struct Sample {
   var shine = vec3f(0);
   for (var i = 0; i < 4; i++) {
     let u = fract(first.zw + f32(v.id * 4 + u32(i)) * vec2f(.7549, .5698));
-    let y = u.x * 2. - 1.;
-    let any = vec3f(sqrt(1. - y * y) * vec2f(cos(u.y * 6.2832), sin(u.y * 6.2832)), y);
+    let any = sphere(u);
     light += lookFrom(q, normalize(n + any * .99)) * .25;
     shine += lookFrom(q, normalize(reflect(ray, n) + any * .25)) * .25;
   }

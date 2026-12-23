@@ -13,7 +13,7 @@ fn sunk() -> f32 {
   return dot(smoothstep(vec4f(LEVEL * .9), vec4f(LEVEL * 1.15), at), vec4f(.25));
 }
 
-// The light of the ball that reaches p, past the letter and through the blood in between.
+// The light of the ball that reaches p, past the logo and through the blood in between.
 fn ballAt(p: vec3f, pixel: vec2f) -> vec3f {
   if (scene.ball.w < .01) { return vec3f(0); }
   // From the ball outwards, in small steps at first: blood right at the ball dims the whole room.
@@ -26,7 +26,7 @@ fn ballAt(p: vec3f, pixel: vec2f) -> vec3f {
   var clear = 1.;
   for (var i = 0; i < 32 && s < far; i++) {
     let q = scene.ball.xyz + ray * s;
-    let away = toLetter(q);
+    let away = toLogo(q);
     // The ball is no point: the further the shadow falls, the softer it gets.
     clear = min(clear, smoothstep(-1., 1., away / (.004 + scene.size * .8 * (1. - s / far))));
     let step = min(min(max(min(away, .2), least), .03 + (s - scene.size) * .3), far - s + .001);
@@ -79,7 +79,7 @@ fn glow(p: vec3f, ray: vec3f) -> vec3f {
     let start = select(first, leave, i >= 6) + turn * f32(i % 6);
     let along = miss * tan(start + turn * .5);
     let q = p + ray * (middle + along);
-    let full = smoothstep(LEVEL * .9, LEVEL * 1.15, density(q)) * step(0., toLetter(q));
+    let full = smoothstep(LEVEL * .9, LEVEL * 1.15, density(q)) * step(0., toLogo(q));
     let away = sqrt(miss * miss + along * along);
     // The gap around the ball glows like the blood does, or the ball would have a dark outline.
     let lit = max(full, under * smoothstep(scene.size * 1.8, scene.size * 1.4, away));
@@ -157,7 +157,7 @@ struct Shade {
   let worn = smoothstep(.35, .65, fbm(n * 5. + 3., 4));
   let rough = normalize(n + (vec3f(noise(n * 24.), noise(n * 24. + 9.), noise(n * 24. + 21.)) - .5) * .04 * worn);
   let edge = pow(1. - max(dot(n, -ray), 0.), 4.);
-  var steel = shade(front, Surface(vec3f(.05, .047, .045) * (.5 + worn), rough, .25, 1., 0.), v.clip.xy);
+  var steel = shade(front, Surface(vec3f(.05, .047, .045) * (.5 + worn), rough, .25, 1., 1., 0.), v.clip.xy);
   steel += mirror(front, reflect(ray, rough)) * mix(vec3f(.42, .4, .38) * (1. - .5 * worn), vec3f(.8), edge);
   let cold = develop(air(steel, front, 0.), front, v.clip.xy).rgb;
   let body = mix(cold, 1. - exp(-ember(miss) * 1.7), smoothstep(0., .7, scene.ball.w));
