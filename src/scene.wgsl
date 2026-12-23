@@ -217,11 +217,11 @@ fn shade(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
   let shine = pow(max(dot(s.normal, normalize(normalize(scene.eye - p) + scene.sun)), 0.), 60.) * 5.;
   // Up in the shaft the light comes from its bright walls, from all around.
   let around = LAMP * scene.lamp * 1.6 * smoothstep(-.05, .3, p.y - scene.tank.y) * (.7 + .3 * s.normal.y);
-  return dusk(p, s, pixel) + s.albedo * around + LAMP * direct * (s.albedo * max(dot(s.normal, scene.sun), 0.) * SHAFT + shine * s.gloss);
+  return dusk(p, s) + s.albedo * around + LAMP * direct * (s.albedo * max(dot(s.normal, scene.sun), 0.) * SHAFT + shine * s.gloss);
 }
 
 // The light outside the beam.
-fn dusk(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
+fn dusk(p: vec3f, s: Surface) -> vec3f {
   let view = normalize(scene.eye - p);
   // Light that bounces off the lit patch of floor. Once there is blood, it comes back red.
   let pool = vec3f(0, .1, -.35) - p;
@@ -235,7 +235,7 @@ fn dusk(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
   light += LAMP * SKY * (max(dot(s.normal, to), 0.) * .8 + .2) * max(to.y + .1, 0.) / (.6 + dot(window, window) * .45) * scene.lamp * s.open * s.sky;
 
   let sheen = pow(max(dot(reflect(-view, s.normal), normalize(vec3f(scene.hatch.x, scene.tank.y, scene.hatch.y) - p)), 0.), 24.) * scene.lamp * .35;
-  let ball = ballAt(p + s.normal * .03, pixel);
+  let ball = ballAt(p, s.normal);
   let at = normalize(scene.ball.xyz - p);
   light += ball * (max(dot(s.normal, at), 0.) * .92 + .08 * s.open);
   let spark = pow(max(dot(s.normal, normalize(view + at)), 0.), 40.) * 2.;
@@ -495,7 +495,7 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
       let on = stained(clean, stainAt(near, n, way), n, way);
       s = Surface(mix(s.albedo, on.albedo, bar), mix(s.normal, on.normal, bar), mix(s.gloss, on.gloss, bar), open, 1., 0.);
     }
-    color = mix(color, dusk(p, s, v.clip.xy), share);
+    color = mix(color, dusk(p, s), share);
     red = mix(red, bloody(s), share);
     light *= mix(vec3f(1), s.albedo / bare, share);
   }

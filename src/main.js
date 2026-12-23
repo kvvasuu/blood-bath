@@ -15,6 +15,7 @@ const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood 
 const SAMPLES = 4
 const HATCH_SAMPLES = 128   // for every pixel of the hatch, two in a frame
 const BARE = ['rgba8unorm', 'rgba8unorm', 'rgba8unorm', 'rgba16float'], HATCH_PICTURE = Array(3).fill('rgba16float')   // what is worked out once
+const LIGHT = [130, 130, 64]   // directions around the ball and distances from it, as in ball.wgsl
 const FOG = [96, 48], WIND = .08   // cells from the floor to the ceiling and from the glass to the back wall, and the size of the cells of moving air
 
 // ---- device ----
@@ -71,13 +72,16 @@ const fogLayout = device.createBindGroupLayout({ entries: [
   { binding: 0, visibility: FRAGMENT, texture: { viewDimension: '3d' } },
   ...[6, 7, 8].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })),
   ...[9, 10, 11, 12, 13].map(binding => ({ binding, visibility: FRAGMENT, texture: { sampleType: 'unfilterable-float' } })),
+  { binding: 14, visibility: FRAGMENT, texture: { viewDimension: '3d' } },
 ] })
+const lightLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } }] })
 const concreteLayout = device.createBindGroupLayout({ entries: [6, 7].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })) })
 const reachLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: COMPUTE, storageTexture: { format: 'r32float' } }] })
 const fogPassLayout = device.createBindGroupLayout({ entries: [
   { binding: 1, visibility: COMPUTE, texture: { viewDimension: '3d' } },
   { binding: 2, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } },
   { binding: 3, visibility: COMPUTE, texture: { viewDimension: '3d' } },
+  { binding: 14, visibility: COMPUTE, texture: { viewDimension: '3d' } },
 ] })
 const windLayout = device.createBindGroupLayout({ entries: [
   { binding: 1, visibility: COMPUTE, texture: { viewDimension: '3d' } },
@@ -91,6 +95,10 @@ const shadowGroup = device.createBindGroup({ layout: shadowLayout, entries: [
   { binding: 0, resource: shadowMap.createView() },
   { binding: 1, resource: device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' }) },
 ] })
+
+// How far the light of the ball gets through the blood, in all directions.
+const light = device.createTexture({ size: LIGHT, dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }).createView()
+const lightGroup = device.createBindGroup({ layout: lightLayout, entries: [{ binding: 0, resource: light }] })
 
 // The density of the blood, and the buffers to compute it in.
 const linear = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
@@ -125,7 +133,7 @@ function createFog([width, height]) {
   const textures = [size, size, size, air, air].map(size => device.createTexture({ size, dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }))
   const buffers = [16, 4].map(bytes => device.createBuffer({ size: air[0] * air[1] * air[2] * bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }))
   const [a, b, sum, c, d] = textures.map(texture => texture.createView())
-  const pass = (from, to, wind) => device.createBindGroup({ layout: fogPassLayout, entries: [{ binding: 1, resource: from }, { binding: 2, resource: to }, { binding: 3, resource: wind }] })
+  const pass = (from, to, wind) => device.createBindGroup({ layout: fogPassLayout, entries: [{ binding: 1, resource: from }, { binding: 2, resource: to }, { binding: 3, resource: wind }, { binding: 14, resource: light }] })
   const blow = (from, to) => device.createBindGroup({ layout: windLayout, entries: [{ binding: 1, resource: from }, { binding: 2, resource: to }, ...buffers.map((buffer, i) => ({ binding: 4 + i, resource: { buffer } }))] })
   fog = {
     size, air, textures, buffers, turn: 0, view: sum,
@@ -154,7 +162,7 @@ function createConcrete(size) {
   const blocks = size.map(pixels => Math.ceil(pixels / 8))
   const texture = device.createTexture({ size: blocks, format: 'r32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
   reach = { blocks, texture, write: device.createBindGroup({ layout: reachLayout, entries: [{ binding: 0, resource: texture.createView() }] }) }
-  const seen = [fog.view, ...concrete.views.slice(0, 3), texture.createView(), ...concrete.hatch, concrete.views[3]]
+  const seen = [fog.view, ...concrete.views.slice(0, 3), texture.createView(), ...concrete.hatch, concrete.views[3], light]
   backdrop = device.createBindGroup({ layout: fogLayout, entries: seen.map((resource, i) => ({ binding: i && 5 + i, resource })) })
 }
 function bakeConcrete(encoder) {
@@ -224,7 +232,7 @@ const [
   logoBakePipeline, wallBakePipeline, hatchPipeline,
   logoPipeline, wallPipeline, bloodPipeline, ballPipeline,
   shadowPipeline, dropPipeline, ballShadowPipeline,
-  fogLightPipeline, fogSumPipeline, reachPipeline,
+  fogLightPipeline, fogSumPipeline, reachPipeline, lightMapPipeline,
   windPushPipeline, windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline,
   splatPipeline, ...blurPipelines
 ] = await Promise.all([
@@ -244,6 +252,7 @@ const [
   shade('ballShadowVertex', { fragment: 'ballShadowFragment' }),
   ...compute(['fogLight', 'fogSum'], shadowLayout, fieldLayout, fogPassLayout),
   ...compute(['reach'], reachLayout, fieldLayout),
+  ...compute(['lightMap'], lightLayout, fieldLayout),
   ...compute(['windPush'], particleLayout, fieldLayout, windLayout),
   ...compute(['windBlow', 'windEven', 'windOdd', 'windFlow'], emptyLayout, fieldLayout, windLayout),
   ...compute(['splat', 'blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ'], splatLayout, fieldLayout),
@@ -564,6 +573,11 @@ function paint(now) {
     smoke.setBindGroup(1, reach.write)
     smoke.setPipeline(reachPipeline)
     smoke.dispatchWorkgroups(...reach.blocks.map(blocks => Math.ceil(blocks / 8)))
+  }
+  if (ball.glow > .01) {
+    smoke.setBindGroup(1, lightGroup)
+    smoke.setPipeline(lightMapPipeline)
+    smoke.dispatchWorkgroups(...LIGHT.slice(0, 2).map(size => Math.ceil(size / 8)))
   }
   smoke.setBindGroup(1, shadowGroup)
   smoke.setBindGroup(3, fog.light[fog.turn])

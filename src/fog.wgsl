@@ -5,7 +5,6 @@
 const FOG = 1.25;                          // how thick it is
 const FOG_LOW = 9.;                       // how much thicker it is above the floor or the blood
 const FOG_RAYS = 2;                       // points of a cell that a frame looks at
-const FOG_STEPS = 10;                     // on the way from the ball to a cell
 
 @group(3) @binding(0) var fog: texture_3d<f32>;         // the sum: light on the way, and what is left of the view
 @group(3) @binding(1) var fogIn: texture_3d<f32>;
@@ -138,21 +137,10 @@ fn solve(id: vec3u, half: i32) {
 // ---- light in the fog ----
 
 // The light of the ball at p. The logo and the blood throw shadows into the fog.
-fn fogBall(p: vec3f, jitter: f32) -> vec3f {
+fn fogBall(p: vec3f) -> vec3f {
   if (scene.ball.w < .01) { return vec3f(0); }
   let way = p - scene.ball.xyz;
-  let far = length(way);
-  let room = max(far - scene.size, 0.);
-  var blood = 0.;
-  var clear = 1.;
-  for (var i = 0; i < FOG_STEPS; i++) {
-    // Closer together near the ball, where blood weighs most.
-    let a = (f32(i) + jitter) / f32(FOG_STEPS);
-    let q = scene.ball.xyz + way / max(far, 1e-4) * (scene.size + room * a * a);
-    clear = min(clear, smoothstep(-.02, .03, toLogo(q)));
-    blood += smoothstep(LEVEL * .9, LEVEL * 1.2, density(q)) * room * 2. * a / f32(FOG_STEPS);
-  }
-  return EMBER * BALL_POWER * scene.ball.w * clear * exp(-THICK * blood) * 1.8 / (far * far + .06);
+  return EMBER * BALL_POWER * scene.ball.w * pastLogo(p, .03) * throughBlood(p) * 1.8 / (dot(way, way) + .06);
 }
 
 @compute @workgroup_size(8, 8, 4) fn fogLight(@builtin(global_invocation_id) id: vec3u) {
@@ -178,7 +166,7 @@ fn fogBall(p: vec3f, jitter: f32) -> vec3f {
     // The lit patch of the floor shines into it from below.
     let floor = vec3f(0, .1, -.35) - p;
     let bounce = .75 / (.7 + dot(floor, floor));
-    let light = LAMP * scene.lamp * (SHAFT * lit + sky + bounce) + fogBall(p, hash(vec3i(id) + vec3i(0, 0, i32(scene.frame) * 64)));
+    let light = LAMP * scene.lamp * (SHAFT * lit + sky + bounce) + fogBall(p);
     let thick = fogDensity(p);
     now = vec4f(light * thick, thick);
   }

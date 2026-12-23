@@ -13,26 +13,94 @@ fn sunk() -> f32 {
   return dot(smoothstep(vec4f(LEVEL * .9), vec4f(LEVEL * 1.15), at), vec4f(.25));
 }
 
-// The light of the ball that reaches p, past the logo and through the blood in between.
-fn ballAt(p: vec3f, pixel: vec2f) -> vec3f {
+// ---- its light ----
+// Once a frame a map is made of how much of its light the blood lets through: for all directions around the ball,
+// and for a row of distances that lie closer together near it. Then every pixel needs only one look at the map.
+
+const WAYS = 128.;                        // directions along each side of the map
+const SHELLS = 64.;                       // distances
+const NEAR = .35;                         // up to this distance from the ball they are close together, in metres
+@group(3) @binding(14) var lightIn: texture_3d<f32>;
+@group(1) @binding(0) var lightOut: texture_storage_3d<rgba16float, write>;
+
+// The directions around a point as a square from -1 to 1: an octahedron, unfolded.
+fn turned(v: vec2f) -> vec2f { return select(vec2f(-1), vec2f(1), v >= vec2f(0)); }
+fn unfold(way: vec3f) -> vec2f {
+  let at = way.xz / (abs(way.x) + abs(way.y) + abs(way.z));
+  return select(at, (1. - abs(at.yx)) * turned(at), way.y < 0.);
+}
+fn fold(at: vec2f) -> vec3f {
+  let y = 1. - abs(at.x) - abs(at.y);
+  return normalize(vec3f(at - turned(at) * max(-y, 0.), y).xzy);
+}
+fn shells() -> f32 { return log(1. + length(vec3f(scene.tank.x, scene.top, scene.tank.z)) / NEAR); }
+
+@compute @workgroup_size(8, 8) fn lightMap(@builtin(global_invocation_id) id: vec3u) {
+  let size = textureDimensions(lightOut);
+  if (any(id.xy >= size.xy)) { return; }
+  // There is one row more on every side, for smooth reading. Beyond an edge the other half of the same edge follows.
+  var at = (vec2f(id.xy) - .5) / WAYS * 2. - 1.;
+  if (abs(at.x) > 1.) { at = vec2f(turned(at).x * 2. - at.x, -at.y); }
+  if (abs(at.y) > 1.) { at = vec2f(-at.x, turned(at).y * 2. - at.y); }
+  let ray = fold(at);
+  let half = scene.tank.xz * .5;
+  let grow = shells() / (SHELLS - 1.);
+  var blood = 0.;
+  var s = 0.;
+  for (var z = 0u; z < size.z; z++) {
+    textureStore(lightOut, vec3u(id.xy, z), vec4f(exp(-THICK * blood), 1));
+    for (var i = 0; i < 2; i++) {
+      let next = NEAR * (exp((f32(z) + f32(i + 1) * .5) * grow) - 1.);
+      let q = scene.ball.xyz + ray * (scene.size + (s + next) * .5);
+      if (q.y > 0. && all(abs(q.xz) < half)) { blood += smoothstep(LEVEL * .9, LEVEL * 1.2, density(q)) * (next - s); }
+      s = next;
+    }
+  }
+}
+fn throughBlood(p: vec3f) -> vec3f {
+  let way = p - scene.ball.xyz;
+  let shell = log(1. + max(length(way) - scene.size, 0.) / NEAR) / shells() * (SHELLS - 1.);
+  return textureSampleLevel(lightIn, fieldSampler, vec3f((unfold(way) * .5 + .5) * WAYS + 1., shell + .5) / vec3f(WAYS + 2., WAYS + 2., SHELLS), 0).rgb;
+}
+
+// The shadow of the logo. Only the part of the way that is as deep as the logo counts: seen from the front that is a
+// line past a few rectangles.
+fn pastLogo(p: vec3f, sharpest: f32) -> f32 {
+  let way = p - scene.ball.xyz;
+  let faces = (vec2f(LOGO_DEPTH, -LOGO_DEPTH) - scene.ball.z) / select(way.z, 1e-5, abs(way.z) < 1e-5);
+  let ends = vec2f(max(min(faces.x, faces.y), 0.), min(max(faces.x, faces.y), 1.));
+  if (ends.x >= ends.y) { return 1.; }
+  let enter = scene.ball.xy + way.xy * ends.x;
+  let leave = scene.ball.xy + way.xy * ends.y;
+  // The ball is no point: the further the shadow falls, the softer it gets.
+  let wide = scene.size * .8;
+  let soft = sharpest + wide * (1. - ends);
+  let long = max(dot(way.xy, way.xy), 1e-6);
+  let across = vec2f(-way.y, way.x) / sqrt(long);
+  var clear = 9.;
+  for (var i = 0; i < BOX_COUNT; i++) {
+    let box = BOXES[i];
+    // How far the line stays to the left or below, to the right or above, or how far it passes the nearest corner.
+    let low = min((box.xy - enter) / soft.x, (box.xy - leave) / soft.y);
+    let high = min((enter - box.zw) / soft.x, (leave - box.zw) / soft.y);
+    let half = (box.zw - box.xy) * .5;
+    let middle = box.xy + half - scene.ball.xy;
+    let off = dot(across, middle);
+    let corner = middle - sign(off) * sign(across) * half;
+    let share = clamp(dot(corner, way.xy) / long, ends.x, ends.y);
+    let past = (abs(off) - dot(abs(across), half)) / (sharpest + wide * (1. - share));
+    clear = min(clear, max(past, max(max(low.x, low.y), max(high.x, high.y))));
+  }
+  return smoothstep(-1., 1., clear);
+}
+
+// The light that reaches a surface at p, past the logo and through the blood in between.
+fn ballAt(surface: vec3f, n: vec3f) -> vec3f {
   if (scene.ball.w < .01) { return vec3f(0); }
-  // From the ball outwards, in small steps at first: blood right at the ball dims the whole room.
+  let p = surface + n * .03;
   let way = p - scene.ball.xyz;
   let far = length(way);
-  let ray = way / far;
-  let least = far / 20.;
-  var s = scene.size + .03 * grain(pixel);
-  var blood = 0.;
-  var clear = 1.;
-  for (var i = 0; i < 32 && s < far; i++) {
-    let q = scene.ball.xyz + ray * s;
-    let away = toLogo(q);
-    // The ball is no point: the further the shadow falls, the softer it gets.
-    clear = min(clear, smoothstep(-1., 1., away / (.004 + scene.size * .8 * (1. - s / far))));
-    let step = min(min(max(min(away, .2), least), .03 + (s - scene.size) * .3), far - s + .001);
-    blood += smoothstep(LEVEL * .9, LEVEL * 1.2, density(q)) * step;
-    s += step;
-  }
+  var clear = pastLogo(p, .004);
   let rise = p.y - scene.tank.y;
   if (rise > .01) {
     // Up into the shaft it shines through the opening and past the bars.
@@ -40,7 +108,8 @@ fn ballAt(p: vec3f, pixel: vec2f) -> vec3f {
     let edge = smoothstep(vec2f(.03), vec2f(-.03), abs(p.xz - lean * rise - scene.hatch) - HATCH);
     clear *= edge.x * edge.y * select(1., bars(p.xz - lean * (rise - BAR_RISE) - scene.hatch, .015), rise > BAR_RISE + BAR);
   }
-  return EMBER * BALL_POWER * scene.ball.w * clear * exp(-THICK * blood) / (far * far + .06);
+  // The map is coarse. Without a distance that fits it, a surface would throw shadows on itself.
+  return EMBER * BALL_POWER * scene.ball.w * clear * throughBlood(p + n * far * 4. / WAYS) / (far * far + .06);
 }
 
 // White hot in the middle, orange at the rim. miss is how far from its middle the view passes.
