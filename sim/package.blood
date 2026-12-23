@@ -1,0 +1,6 @@
+Package {
+    name: "bath"
+    version: "0.1.0"
+    entry: "bath.root"
+    ffi: Ffi { symbols: ["bath_*"] }
+}

@@ -1,0 +1,2 @@
+# sim/build.sh runs in Linux, so it must keep its line endings on Windows too.
+* text=auto eol=lf

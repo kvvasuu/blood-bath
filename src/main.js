@@ -1,0 +1,394 @@
+import { mesh, DEPTH as LETTER_DEPTH } from './k.js'
+import sceneCode from './scene.wgsl?raw'
+import bloodCode from './blood.wgsl?raw'
+import ballCode from './ball.wgsl?raw'
+
+// The glass is the screen: the cell takes its proportions and the camera looks straight at the back wall.
+const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2
+const EYE_DISTANCE = 3.4
+const HATCH = [1.15, .62], BARS = { gap: .29, radius: .034, rise: .13 }   // the same as in scene.wgsl
+const MAX_PARTICLES = 40000, FINER = 4   // voxels of the surface per cell of the simulation
+const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
+const SAMPLES = 4
+
+// ---- device ----
+
+const canvas = document.querySelector('canvas')
+const adapter = await navigator.gpu?.requestAdapter()
+if (!adapter) {
+  canvas.outerHTML = '<p>This demo needs a browser with WebGPU.</p>'
+  throw Error('WebGPU unavailable')
+}
+const device = await adapter.requestDevice()
+const context = canvas.getContext('webgpu')
+const canvasFormat = navigator.gpu.getPreferredCanvasFormat()
+const format = canvasFormat + '-srgb'
+context.configure({ device, format: canvasFormat, viewFormats: [format] })
+
+const module = device.createShaderModule({ code: [sceneCode, bloodCode, ballCode].join('\n') })
+
+// ---- resources ----
+
+const letter = mesh()
+const letterBuffer = device.createBuffer({ size: letter.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST })
+device.queue.writeBuffer(letterBuffer, 0, letter)
+
+// Position, velocity, and how full the cell is around every particle.
+const particleBuffers = [3, 3, 1].map(n => device.createBuffer({ size: MAX_PARTICLES * n * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }))
+
+const scene = new Float32Array(64)
+const sceneBuffer = device.createBuffer({ size: scene.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+const shadowMap = device.createTexture({
+  size: [2048, 2048], format: 'depth32float',
+  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+})
+
+const { VERTEX, FRAGMENT, COMPUTE } = GPUShaderStage
+const sceneLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: VERTEX | FRAGMENT | COMPUTE, buffer: {} }] })
+const shadowLayout = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: FRAGMENT, texture: { sampleType: 'depth' } },
+  { binding: 1, visibility: FRAGMENT, sampler: { type: 'comparison' } },
+] })
+const fieldLayout = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: FRAGMENT, texture: { viewDimension: '3d' } },
+  { binding: 1, visibility: VERTEX | FRAGMENT | COMPUTE, sampler: {} },
+  { binding: 2, visibility: VERTEX | FRAGMENT | COMPUTE, texture: {} },
+] })
+const splatLayout = device.createBindGroupLayout({ entries: [
+  ...[2, 3, 10].map(binding => ({ binding, visibility: COMPUTE, buffer: { type: 'read-only-storage' } })),
+  ...[4, 5, 6, 7].map(binding => ({ binding, visibility: COMPUTE, buffer: { type: 'storage' } })),
+  { binding: 8, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } },
+  { binding: 9, visibility: COMPUTE, buffer: { type: 'storage' } },
+] })
+const sceneGroup = device.createBindGroup({ layout: sceneLayout, entries: [{ binding: 0, resource: { buffer: sceneBuffer } }] })
+const shadowGroup = device.createBindGroup({ layout: shadowLayout, entries: [
+  { binding: 0, resource: shadowMap.createView() },
+  { binding: 1, resource: device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' }) },
+] })
+
+// The density of the blood, and the buffers to compute it in.
+const linear = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
+const nothing = device.createTexture({ size: [1, 1, 1], dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING }).createView()
+let field
+function createField(size, shape) {
+  field?.texture.destroy()
+  field?.letter.destroy()
+  field?.buffers.forEach(buffer => buffer.destroy())
+  const texture = device.createTexture({ size, dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
+  const buffers = [0, 1, 2, 3, 4].map(() => device.createBuffer({ size: size[0] * size[1] * size[2] * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }))
+  const letter = device.createTexture({ size: shape.size, format: 'r8snorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST })
+  device.queue.writeTexture({ texture: letter }, Int8Array.from(shape.distance, d => Math.max(-1, Math.min(1, d * 2)) * 127), { bytesPerRow: shape.size[0] }, shape.size)
+  const storage = [...particleBuffers, ...buffers].map((buffer, i) => ({ binding: [2, 3, 10, 4, 5, 6, 7, 9][i], resource: { buffer } }))
+  const solidView = { binding: 2, resource: letter.createView() }, sampler = { binding: 1, resource: linear }
+  field = {
+    size, texture, letter, buffers,
+    read: device.createBindGroup({ layout: fieldLayout, entries: [{ binding: 0, resource: texture.createView() }, sampler, solidView] }),
+    // The passes that write the field may not read it, so they get another one in its place.
+    solid: device.createBindGroup({ layout: fieldLayout, entries: [{ binding: 0, resource: nothing }, sampler, solidView] }),
+    write: device.createBindGroup({ layout: splatLayout, entries: [...storage, { binding: 8, resource: texture.createView() }] }),
+  }
+}
+
+// ---- pipelines ----
+
+const letterVertices = [{ arrayStride: 24, attributes: [
+  { shaderLocation: 0, offset: 0, format: 'float32x3' },
+  { shaderLocation: 1, offset: 12, format: 'float32x3' },
+] }]
+
+const particleVertices = [0, 1].map(shaderLocation => ({
+  arrayStride: 12, stepMode: 'instance', attributes: [{ shaderLocation, offset: 0, format: 'float32x3' }],
+}))
+
+const layout = (...bindGroupLayouts) => device.createPipelineLayout({ bindGroupLayouts })
+
+function pipeline(name, buffers = []) {
+  return device.createRenderPipeline({
+    layout: layout(sceneLayout, shadowLayout, fieldLayout),
+    vertex: { module, entryPoint: name + 'Vertex', buffers },
+    fragment: { module, entryPoint: name + 'Fragment', targets: [{ format }] },
+    depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: true },
+    multisample: { count: SAMPLES },
+  })
+}
+const letterPipeline = pipeline('letter', letterVertices)
+const wallPipeline = pipeline('wall')
+const bloodPipeline = device.createRenderPipeline({
+  layout: layout(sceneLayout, shadowLayout, fieldLayout),
+  vertex: { module, entryPoint: 'screenVertex' },
+  fragment: { module, entryPoint: 'bloodFragment', targets: [{ format, blend: {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+    alpha: { srcFactor: 'zero', dstFactor: 'one' },
+  } }] },
+  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: true },
+  multisample: { count: SAMPLES },
+})
+
+const ballPipeline = device.createRenderPipeline({
+  layout: layout(sceneLayout, shadowLayout, fieldLayout),
+  vertex: { module, entryPoint: 'ballVertex' },
+  fragment: { module, entryPoint: 'ballFragment', targets: [{ format, blend: {
+    color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+    alpha: { srcFactor: 'zero', dstFactor: 'one' },
+  } }] },
+  primitive: { topology: 'triangle-strip' },
+  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: false },
+  multisample: { count: SAMPLES },
+})
+
+const shadowDepth = { format: 'depth32float', depthCompare: 'less', depthWriteEnabled: true }
+const shadowPipeline = device.createRenderPipeline({
+  layout: layout(sceneLayout),
+  vertex: { module, entryPoint: 'shadowVertex', buffers: letterVertices },
+  depthStencil: shadowDepth,
+})
+const emptyLayout = device.createBindGroupLayout({ entries: [] })
+const emptyGroup = device.createBindGroup({ layout: emptyLayout, entries: [] })
+const dropPipeline = device.createRenderPipeline({
+  layout: layout(sceneLayout, emptyLayout, fieldLayout),
+  vertex: { module, entryPoint: 'dropVertex', buffers: particleVertices },
+  fragment: { module, entryPoint: 'dropFragment', targets: [] },
+  primitive: { topology: 'triangle-strip' },
+  depthStencil: shadowDepth,
+})
+const ballShadowPipeline = device.createRenderPipeline({
+  layout: layout(sceneLayout),
+  vertex: { module, entryPoint: 'ballShadowVertex' },
+  fragment: { module, entryPoint: 'dropFragment', targets: [] },
+  primitive: { topology: 'triangle-strip' },
+  depthStencil: shadowDepth,
+})
+const [splatPipeline, ...blurPipelines] = ['splat', 'blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ'].map(entryPoint =>
+  device.createComputePipeline({ layout: layout(sceneLayout, splatLayout, fieldLayout), compute: { module, entryPoint } }))
+
+// ---- simulation ----
+
+const status = document.querySelector('output')
+const worker = new Worker(new URL('./bath.js', import.meta.url), { type: 'module' })
+const blood = { id: 0, count: 0, at: 0, ms: 0 }
+let letterMap = null   // distance to the outline of the letter, 8 samples per cell
+
+worker.onerror = e => console.error('simulation:', e.message)
+worker.onmessage = ({ data }) => {
+  if (data.id !== blood.id) return
+  if (data.shape) {
+    const { n, cell, shape } = data
+    createField(n.map(cells => (cells - 2) * FINER), shape)
+    letterMap = shape
+    scene.set([n[0] / 2, 1, n[2] / 2, cell[0] * .4, ...cell], 44)
+    scene[56] = (n[1] - 2) * cell[1]
+    return
+  }
+  const { buffer, count, at, ms } = data
+  particleBuffers.forEach((target, i) => device.queue.writeBuffer(target, 0, buffer, i * count * 12, count * (i < 2 ? 12 : 4)))
+  worker.postMessage({ buffer }, [buffer])
+  Object.assign(blood, { count, at, ms: blood.ms + (ms - blood.ms) * .05 })
+  scene[54] = count
+}
+setInterval(() => {
+  status.textContent = blood.count ? `${blood.count.toLocaleString('en')} particles · ${blood.ms.toFixed(1)} ms a step · Blood → wasm · move to stir, click for light` : ''
+}, 500)
+
+// ---- pointer: it carries a ball that the blood bounces off, a click makes it glow ----
+
+const ball = { target: null, at: [0, 0, 0], size: 0, on: false, glow: 0 }
+function point(e) {
+  ball.target = [(e.clientX / canvas.clientWidth - .5) * scene[40], (.5 - e.clientY / canvas.clientHeight) * scene[41]]
+}
+canvas.addEventListener('pointerdown', point)
+canvas.addEventListener('pointermove', point)
+canvas.addEventListener('pointerleave', () => { ball.target = null })
+canvas.addEventListener('click', () => { ball.on = !ball.on })
+
+const step = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t) }
+function moveBall(dt) {
+  const { target, at } = ball, { radius } = BALL, skin = BALL.skin * scene[48], [width, height] = scene.subarray(40)
+  ball.size += ((target ? 1 : 0) - ball.size) * (1 - Math.exp(-dt * 12))
+  ball.glow += ((target && ball.on ? 1 : 0) - ball.glow) * (1 - Math.exp(-dt * 9))
+  if (target && letterMap) {
+    // It stays behind the pointer and inside the cell.
+    const place = z => target.map((v, i) => {
+      const room = [width, height][i] / 2 - radius
+      return Math.min(room, Math.max(-room, v * (DEPTH / 2 + EYE_DISTANCE - z) / EYE_DISTANCE)) + i * height / 2
+    })
+    // Under the surface it comes closer to the glass, or the blood would hide it. In front of the letter it makes way.
+    const level = blood.count / 5.7 * scene[48] * scene[49] * scene[50] / (width * DEPTH)
+    let z = BALL.z, [x, y] = place(z)
+    z += (BALL.deep - z) * step(level + .3, level - .05, y)
+    ;[x, y] = place(z)
+    const { size, distance } = letterMap, near = radius + skin
+    const letter = distance[Math.round((x / scene[48] + scene[44]) * 8) + Math.round((y / scene[49] + 1) * 8) * size[0]]
+    if (letter < near) z = Math.max(z, LETTER_DEPTH / 2 + Math.sqrt(near ** 2 - Math.max(letter, 0) ** 2))
+    ;[x, y] = place(z)
+    const ease = ball.size < .05 ? 1 : 1 - Math.exp(-dt * 30)
+    ;[x, y, z].forEach((v, i) => { at[i] += (v - at[i]) * ease })
+  }
+  worker.postMessage({ ball: target && { at: [...at], radius: (radius + skin) * ball.size } })
+  scene[57] = radius * ball.size
+  scene.set([...at, ball.glow], 60)
+}
+
+// ---- frame ----
+
+const calm = matchMedia('(prefers-reduced-motion: reduce)')
+let color, depth, room, restart, last = 0
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio, 2), limit = device.limits.maxTextureDimension2D
+  const width = Math.min(limit, Math.max(1, Math.round(canvas.clientWidth * dpr)))
+  const height = Math.min(limit, Math.max(1, Math.round(canvas.clientHeight * dpr)))
+  if (color?.width === width && color.height === height) return
+  color?.destroy()
+  depth?.destroy()
+  canvas.width = width
+  canvas.height = height
+  const target = { size: [width, height], sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }
+  color = device.createTexture({ ...target, format })
+  depth = device.createTexture({ ...target, format: 'depth24plus' })
+
+  const aspect = width / height
+  const tank = [Math.max(HEIGHT * aspect, MIN_WIDTH), 0, DEPTH]
+  tank[1] = tank[0] / aspect
+  const eye = [0, tank[1] / 2, DEPTH / 2 + EYE_DISTANCE]
+  const sun = normalize([-.7 / tank[1], 1, 1.15 / tank[1]])
+  const letterCenter = [0, 1.22, 0]
+  scene.set(multiply(perspective(2 * EYE_DISTANCE / tank[1], aspect, .1, 20), lookAt(eye, [0, eye[1], 0])), 0)
+  scene.set(multiply(orthographic(1.7, .1, 12), lookAt(letterCenter.map((v, i) => v + sun[i] * 6), letterCenter)), 16)
+  scene.set(eye, 32)
+  scene.set(sun, 36)
+  scene.set(tank, 40)
+
+  const hatch = [0, 2].map((axis, i) => {
+    const free = tank[axis] / 2 - HATCH[i] - .06
+    return Math.min(free, Math.max(-free, sun[axis] / sun[1] * (tank[1] - 1.5)))
+  })
+  scene.set(hatch, 52)
+  scene[55] = height
+  scene[56] = tank[1]
+
+  room = { tank, eye, hatch: { x: hatch[0], z: hatch[1], width: HATCH[0], depth: HATCH[1] }, bars: BARS }
+  pour()
+}
+
+// Starts with an empty cell. Waits until the window or the slider has stopped changing.
+function pour() {
+  blood.id++
+  blood.count = 0
+  createField([1, 1, 1], { size: [1, 1], distance: [0] })
+  letterMap = null
+  clearTimeout(restart)
+  restart = setTimeout(() => worker.postMessage({ ...room, particles: slider.valueAsNumber, id: blood.id }), 200)
+}
+const slider = document.querySelector('input')
+const showCount = () => { slider.nextElementSibling.textContent = slider.valueAsNumber.toLocaleString('en') }
+slider.max = MAX_PARTICLES
+slider.addEventListener('input', () => { showCount(); pour() })
+showCount()
+
+// A tired lamp: a slow waver, and now and then a short dip.
+function lamp(t) {
+  if (calm.matches) return 1
+  const dip = Math.max(0, Math.sin(t * .53) * Math.sin(t * .31 + 1) - .72) * 3
+  return 1 + .05 * Math.sin(t * 2.3) * Math.sin(t * 5.1) - dip * .5 * (.5 + .5 * Math.sin(t * 23) * Math.sin(t * 9.7))
+}
+
+function frame(now) {
+  resize()
+  scene[35] = now / 1000
+  scene[39] = lamp(now / 1000)
+  scene[43] = Math.min(now - last, 100) / 1000
+  last = now
+  moveBall(Math.min(scene[43], .05))
+  scene[51] = Math.min(Math.max(performance.timeOrigin + now - blood.at, 0), 34) / 1000
+  device.queue.writeBuffer(sceneBuffer, 0, scene)
+
+  const encoder = device.createCommandEncoder()
+  const shadow = encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
+    view: shadowMap.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store',
+  } })
+  shadow.setPipeline(shadowPipeline)
+  shadow.setBindGroup(0, sceneGroup)
+  shadow.setVertexBuffer(0, letterBuffer)
+  shadow.draw(letter.length / 6)
+  if (ball.size > .02) {
+    shadow.setPipeline(ballShadowPipeline)
+    shadow.draw(4)
+  }
+  if (blood.count) {
+    shadow.setPipeline(dropPipeline)
+    shadow.setBindGroup(1, emptyGroup)
+    shadow.setBindGroup(2, field.solid)
+    particleBuffers.slice(0, 2).forEach((buffer, i) => shadow.setVertexBuffer(i, buffer))
+    shadow.draw(4, blood.count)
+  }
+  shadow.end()
+
+  if (blood.count) {
+    encoder.clearBuffer(field.buffers[0])
+    const compute = encoder.beginComputePass()
+    compute.setBindGroup(0, sceneGroup)
+    compute.setBindGroup(1, field.write)
+    compute.setBindGroup(2, field.solid)
+    compute.setPipeline(splatPipeline)
+    compute.dispatchWorkgroups(Math.ceil(blood.count / 64))
+    for (const pipeline of blurPipelines) {
+      compute.setPipeline(pipeline)
+      compute.dispatchWorkgroups(...field.size.map((size, i) => Math.ceil(size / [8, 8, 4][i])))
+    }
+    compute.end()
+  }
+
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [{
+      view: color.createView(), resolveTarget: context.getCurrentTexture().createView({ format }),
+      loadOp: 'clear', storeOp: 'discard',
+    }],
+    depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+  })
+  pass.setBindGroup(0, sceneGroup)
+  pass.setBindGroup(1, shadowGroup)
+  pass.setBindGroup(2, field.read)
+  pass.setPipeline(letterPipeline)
+  pass.setVertexBuffer(0, letterBuffer)
+  pass.draw(letter.length / 6)
+  pass.setPipeline(wallPipeline)
+  pass.draw(30)
+  if (blood.count) {
+    pass.setPipeline(bloodPipeline)
+    pass.draw(3)
+  }
+  if (ball.size > .02) {
+    pass.setPipeline(ballPipeline)
+    pass.draw(4)
+  }
+  pass.end()
+  device.queue.submit([encoder.finish()])
+  requestAnimationFrame(frame)
+}
+requestAnimationFrame(frame)
+
+// ---- math: column-major matrices, right-handed, depth 0..1 ----
+
+function normalize(v) { const l = Math.hypot(...v); return v.map(x => x / l) }
+function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+function multiply(a, b) {
+  return Array.from({ length: 16 }, (_, i) => {
+    const row = i % 4, col = i - row
+    return a[row] * b[col] + a[row + 4] * b[col + 1] + a[row + 8] * b[col + 2] + a[row + 12] * b[col + 3]
+  })
+}
+function lookAt(eye, target) {
+  const z = normalize(eye.map((v, i) => v - target[i]))
+  const x = normalize(cross([0, 1, 0], z))
+  const y = cross(z, x)
+  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]
+}
+// focal: distance to a plane divided by half the height that is visible on it.
+function perspective(focal, aspect, near, far) {
+  return [focal / aspect, 0, 0, 0, 0, focal, 0, 0, 0, 0, far / (near - far), -1, 0, 0, near * far / (near - far), 0]
+}
+function orthographic(half, near, far) {
+  return [1 / half, 0, 0, 0, 0, 1 / half, 0, 0, 0, 0, 1 / (near - far), 0, 0, 0, near / (near - far), 1]
+}
