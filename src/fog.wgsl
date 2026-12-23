@@ -42,9 +42,8 @@ fn windCell(p: vec3f) -> vec3f { return p / vec3f(scene.tank.x, scene.top, scene
 
 @compute @workgroup_size(64) fn windPush(@builtin(global_invocation_id) id: vec3u) {
   if (f32(id.x) >= scene.count) { return; }
-  let i = id.x * 3;
-  let v = vec3f(velocities[i], velocities[i + 1], velocities[i + 2]);
-  let p = world(vec3f(positions[i], positions[i + 1], positions[i + 2]), v);
+  let v = speedOf(id.x);
+  let p = world(placeOf(id.x), v);
   let size = vec3i(textureDimensions(fogOut));
   let cell = index(vec3i(windCell(p) * vec3f(size)), size) * 4;
   let push = vec3i(v * scene.cell * 256.);

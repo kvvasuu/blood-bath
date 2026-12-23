@@ -91,10 +91,17 @@ struct Ball {
   return Ball(scene.viewProj * vec4f(p, 1), p);
 }
 // The same seen from the light.
-@vertex fn ballShadowVertex(@builtin(vertex_index) i: u32) -> Drop {
+struct Shade {
+  @builtin(position) clip: vec4f,
+  @location(0) at: vec2f,
+}
+@vertex fn ballShadowVertex(@builtin(vertex_index) i: u32) -> Shade {
   let at = vec2f(f32(i & 1), f32(i >> 1)) * 2. - 1.;
   let clip = scene.sunProj * vec4f(scene.ball.xyz, 1);
-  return Drop(vec4f(clip.xy + at * scene.size / 1.7, clip.zw), at);
+  return Shade(vec4f(clip.xy + at * scene.size / 1.7, clip.zw), at);
+}
+@fragment fn ballShadowFragment(v: Shade) {
+  if (dot(v.at, v.at) > 1.) { discard; }
 }
 @fragment fn ballFragment(v: Ball) -> Lit {
   let ray = normalize(v.p - scene.eye);

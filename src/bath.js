@@ -4,7 +4,8 @@ import { LOOPS, XY, DEPTH } from './k.js'
 import wasm from './bath.wasm?url'
 
 const VOLUME = 4.88, LEVEL = .8, SHAFT = .625, STEP = 1 / 60   // m³ of blood, how deep it may get, and the way above the ceiling
-const GRAVITY = 12, ROUNDS = 40, STIFFNESS = 12, REST = 8, FINE = 8
+const GRAVITY = 12, ROUNDS = 20, STIFFNESS = 12, REST = 8, FINE = 8
+const SORT = 64   // steps
 const FLIP = .96, PULL = .5   // thicker blood: less FLIP; streams that hold together better: more PULL
 const BOUNCE = .35, DRAG = { radius: .34, grip: .7 }   // how hard blood bounces off the ball, and how much of it comes along
 const POUR = { right: .6, left: -.8, pace: .6, z: .3, radius: .17, speed: 2.8, delay: 2 }   // it wanders between right and left, half on the letter, half in front of it
@@ -24,7 +25,7 @@ onmessage = async ({ data }) => {
   const compiled = await module
   max = data.particles
   bath = fill(new WebAssembly.Instance(compiled, {}).exports, data)
-  spare = [new ArrayBuffer(max * 28), new ArrayBuffer(max * 28)]
+  spare = [new ArrayBuffer(max * 32), new ArrayBuffer(max * 32)]
   waiting = false
   due = performance.now()
   postMessage({ id: bath.id, n: bath.n, cell: bath.cell, shape: bath.shape() })
@@ -39,29 +40,33 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
   const cell = tank.map((size, i) => size / (n[i] - 2))
   const roof = n[1] - 1
   n[1] += Math.round(SHAFT / cell[1])
-  const length = n[0] * n[1] * n[2]
+  const length = Math.ceil(n[0] * n[1] * n[2] / 4) * 4, faces = length * 2   // four at a time
+  const half = Math.ceil(n[0] / 8) * 4 * n[1] * n[2] * 2, blocks = half / 4   // the cells of one colour after the other, see `halves`
   const alloc = count => {
     const at = wasm.blood_alloc(count * 4, 16) >>> 0
     if (!at) throw Error('out of wasm memory')
     return at
   }
   const map = [n[0] * FINE + 1, n[1] * FINE + 1], area = map[0] * map[1]
-  const shape = alloc(area), xy = alloc(XY.length), loops = alloc(LOOPS.length), pos = alloc(particles * 3), vel = alloc(particles * 3), around = alloc(particles)
-  const [open, au, av, aw, open1, au1, av1, aw1, moved, u, v, w, u0, v0, w0, weight, density, cells] = Array.from({ length: 18 }, () => alloc(length))
+  const shape = alloc(area), xy = alloc(XY.length), loops = alloc(LOOPS.length), scratch = alloc(length)
+  let parts = alloc(particles * 8), sorted = alloc(particles * 8)
+  const [open, au, av, aw, open1, au1, av1, aw1, moved, full, density, flow] = Array.from({ length: 12 }, () => alloc(length))
+  const [u, v, w] = [0, 1, 2].map(() => alloc(faces))
+  const push = alloc(half), blood = alloc(half), list = alloc(blocks * 3), block = alloc(blocks * 28)
   new Float32Array(wasm.memory.buffer, xy, XY.length).set(XY)
   new Uint32Array(wasm.memory.buffer, loops, LOOPS.length).set(LOOPS)
   const [left, right] = [-1, 1].map(side => n[0] / 2 + (hatch.x + side * hatch.width) / cell[0])
   const [back, front] = [-1, 1].map(side => n[2] / 2 + (hatch.z + side * hatch.depth) / cell[2])
   const shaft = [roof, left, right, back, front]
   const grate = [roof + bars.rise / cell[1], bars.radius * 1.3 / cell[0], bars.gap / cell[0], n[0] / 2 + hatch.x / cell[0]]
-  const half = DEPTH / 2 / cell[2]
+  const thick = DEPTH / 2 / cell[2]
   wasm.bath_letter(xy, XY.length, loops, LOOPS.length, shape, area, n[0], n[1], cell[0], cell[1])
-  wasm.bath_open(shape, area, half, open, length, au, length, av, length, aw, length, ...n, ...shaft)
+  wasm.bath_open(shape, area, thick, open, length, au, length, av, length, aw, length, ...n, ...shaft)
 
   const speed = POUR.speed / cell[1]
   // A narrow cell needs less blood to reach the same level.
-  const limit = Math.min(particles, Math.round(LEVEL / cell[1] * (n[0] - 2) * (n[2] - 2) * REST))
-  let count = 0, steps = 0, held = null
+  const limit = Math.min(particles, Math.round(LEVEL / cell[1] * (n[0] - 2) * (n[2] - 2) * REST)) & ~3
+  let count = 0, owed = 0, steps = 0, held = null
 
   const toGrid = ([x, y, z]) => [x / cell[0] + n[0] / 2, y / cell[1] + 1, z / cell[2] + n[2] / 2]
   const from = toGrid(eye)
@@ -77,7 +82,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
     const speed = at.map((v, i) => (v - old[i]) / STEP), fast = Math.hypot(...speed), slow = Math.min(1, 8 / cell[0] / (fast + 1e-6))
     if (fast * cell[0] > .05) {
       const start = at.map((v, i) => v + (old[i] - v) * slow)
-      wasm.bath_stir(pos, k, vel, k, ...from, ...towards(start), ...towards(at), DRAG.radius / cell[0], STEP, Math.min(DRAG.grip, fast * cell[0] * .5))
+      wasm.bath_stir(parts, k, ...from, ...towards(start), ...towards(at), DRAG.radius / cell[0], STEP, Math.min(DRAG.grip, fast * cell[0] * .5))
     }
     return [...at, ...speed.map(v => v * slow), ball.radius / cell[0]]
   }
@@ -92,25 +97,28 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
       const way = .5 + .5 * Math.cos(Math.max(t, 0) * POUR.pace)
       const x = POUR.left + (POUR.right - POUR.left) * way + .03 * Math.sin(t * 1.3) + .025 * Math.sin(t * 9.7), z = POUR.z + .05 * Math.sin(t * 1.7 + 2) + .025 * Math.sin(t * 12.1)
       const radius = POUR.radius * swell * Math.min(1, .3 + (limit - count) / limit * 6) / cell[0]
-      const room = t < 0 ? 0 : Math.min(Math.round(REST * Math.PI * radius ** 2 * speed * STEP), limit - count)
+      if (t > 0) owed += REST * Math.PI * radius ** 2 * speed * STEP
+      const room = Math.min(owed & ~3, limit - count)   // they come in fours
       if (room) {
-        const at = count * 12
-        wasm.bath_pour(pos + at, room * 3, vel + at, room * 3, n[0] / 2 + x / cell[0], n[2] / 2 + z / cell[2], radius, speed, STEP, n[1], steps * 4096)
+        owed -= room
+        wasm.bath_pour(parts + count * 32, room * 8, count, n[0] / 2 + x / cell[0], n[2] / 2 + z / cell[2], radius, speed, STEP, n[1], steps * 4096)
         count += room
       }
-      const k = count * 3, sphere = touch(k)
-      wasm.bath_ball(pos, k, vel, k, ...sphere, BOUNCE)
+      const k = count * 8, sphere = touch(k)
+      if (steps % SORT === 0) {
+        wasm.bath_sort(parts, k, sorted, k, scratch, length, ...n);
+        [parts, sorted] = [sorted, parts]
+      }
+      wasm.bath_ball(parts, k, ...sphere, BOUNCE)
       wasm.bath_block(open, length, au, length, av, length, aw, length, open1, length, au1, length, av1, length, aw1, length, moved, length, ...n, ...sphere)
-      wasm.bath_move(pos, k, vel, k, around, count, shape, area, half, ...n, STEP, GRAVITY / cell[1], ...shaft, ...grate)
-      wasm.bath_to_grid(pos, k, vel, k, open1, length, au1, length, av1, length, aw1, length, u, length, v, length, w, length, u0, length, v0, length, w0, length, weight, length, density, length, ...n)
-      wasm.bath_pressure(pos, k, open1, length, au1, length, av1, length, aw1, length, moved, length, density, length, u0, length, v0, length, w0, length, u, length, v, length, w, length, cells, length, ...n, ROUNDS, STIFFNESS)
-      wasm.bath_to_particles(pos, k, vel, k, u, length, v, length, w, length, u0, length, v0, length, w0, length, weight, length, around, count, ...n, FLIP, PULL)
+      wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, GRAVITY / cell[1], ...shaft, ...grate)
+      wasm.bath_to_grid(parts, k, open1, length, au1, length, av1, length, aw1, length, u, faces, v, faces, w, faces, full, length, density, length, flow, length, blood, half, ...n)
+      wasm.bath_pressure(open1, length, au1, length, av1, length, aw1, length, moved, length, density, length, flow, length, blood, half, u, faces, v, faces, w, faces, push, half, list, blocks * 3, block, blocks * 28, ...n, ROUNDS, STIFFNESS)
+      wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, ...n, FLIP, PULL)
       return count
     },
     copy(buffer) {
-      new Float32Array(buffer, 0, count * 3).set(new Float32Array(wasm.memory.buffer, pos, count * 3))
-      new Float32Array(buffer, count * 12, count * 3).set(new Float32Array(wasm.memory.buffer, vel, count * 3))
-      new Float32Array(buffer, count * 24, count).set(new Float32Array(wasm.memory.buffer, around, count))
+      new Float32Array(buffer, 0, count * 8).set(new Float32Array(wasm.memory.buffer, parts, count * 8))
     },
   }
 }

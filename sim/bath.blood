@@ -3,6 +3,12 @@
 /// Everything is measured in grid cells. The outermost layer of cells is wall, so the inside of the
 /// tank runs from 1 to n - 1 on every axis. Above `roof` only the shaft of the hatch is open, from
 /// (left, back) to (right, front). The host owns all buffers and passes them in as slices.
+///
+/// Everything works on four numbers at a time (SIMD). In memory:
+/// - `parts` holds the particles in blocks of four, 32 numbers each: four x, y and z, how full the tank is around
+///   them, from 0 to 1, their speeds along x, y and z, and a number from 0 to 1 that every particle keeps for life.
+/// - `u`, `v` and `w` are the flow through the faces on the lower x, y and z side of every cell. Each face has
+///   two numbers. While particles are collected they are momentum and weight, then the new and the old flow.
 namespace bath
 
 /// Particles per cell in blood at rest.
@@ -24,46 +30,153 @@ const YIELD: f32 = 0.6
 const GAP: f32 = 0.08
 /// How dense a solid cell looks to blood nearby: walls hold it a little.
 const WET: f32 = 0.35
-/// Over-relaxation of the pressure solver.
-const RELAX: f32 = 1.9
+/// Over-relaxation of the pressure solver. A pool a few cells deep settles fastest with about this.
+const RELAX: f32 = 1.6
+/// Numbers per block of the pressure solver: six neighbours and the flow, for four cells each.
+const BLOCK: u64 = 28
 
 /// Strides of a field. Cell (i, j, k) is at i + j * row + k * slab.
 @derive(Copy)
 struct Grid { nx: u64, ny: u64, nz: u64, row: u64, slab: u64, len: u64 }
 
+/// The masks change nothing, no tank is that large. They tell the compiler that sums of these numbers never
+/// overflow, and then it can drop most bounds checks.
 @overflow(wrap)
 fn grid(nx: u32, ny: u32, nz: u32) -> Grid {
-    let x = nx.to_u64()
-    let y = ny.to_u64()
-    let z = nz.to_u64()
-    Grid { nx: x, ny: y, nz: z, row: x, slab: x * y, len: x * y * z }
+    let x = (nx & 1023u32).to_u64()
+    let y = (ny & 1023u32).to_u64()
+    let z = (nz & 1023u32).to_u64()
+    Grid { nx: x, ny: y, nz: z, row: x, slab: (x * y) & 0xfffff, len: x * y * z }
 }
 
-/// A point between eight nodes: the lowest node and how far past it the point lies.
-@derive(Copy)
-struct Spot { at: u64, x: f32, y: f32, z: f32 }
+/// Four numbers from `field`, starting at `at`.
+@inline(always)
+fn load(field: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(field, at) }
 
-@inline(always) @overflow(wrap)
-fn spot(x: f32, y: f32, z: f32, g: Grid) -> Spot {
-    let i = x.to_u32()
-    let j = y.to_u32()
-    let k = z.to_u32()
-    Spot {
-        at: i.to_u64() + j.to_u64() * g.row + k.to_u64() * g.slab,
-        x: x - i.to_f32(), y: y - j.to_f32(), z: z - k.to_f32(),
+@inline(always)
+fn wide(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+/// Four particles: a block of `parts`.
+struct Particles {
+    x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, around: simd<f32, 4>,
+    vx: simd<f32, 4>, vy: simd<f32, 4>, vz: simd<f32, 4>, own: simd<f32, 4>,
+}
+
+/// Numbers per block of particles.
+const FOUR: u64 = 32
+
+@inline(always)
+fn take(block: [f32]) -> Particles {
+    Particles {
+        x: load(block, 0), y: load(block, 4), z: load(block, 8), around: load(block, 12),
+        vx: load(block, 16), vy: load(block, 20), vz: load(block, 24), own: load(block, 28),
     }
 }
 
-@inline(always) @overflow(wrap)
-fn sample(field: [f32], s: Spot, g: Grid) -> f32 {
-    let a = s.at
-    let b = a + g.row
-    let c = a + g.slab
-    let d = c + g.row
-    let x0 = 1.0 - s.x
-    let low = (field[a] * x0 + field[a + 1] * s.x) * (1.0 - s.y) + (field[b] * x0 + field[b + 1] * s.x) * s.y
-    let high = (field[c] * x0 + field[c + 1] * s.x) * (1.0 - s.y) + (field[d] * x0 + field[d + 1] * s.x) * s.y
-    low * (1.0 - s.z) + high * s.z
+@inline(always)
+fn put(mut to: [f32], at: u64, what: simd<f32, 4>) { std.simd.f32x4.store_slice(what, mut to, at) }
+
+@inline(always)
+fn put_places(mut block: [f32], x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>) {
+    put(mut block, 0, x)
+    put(mut block, 4, y)
+    put(mut block, 8, z)
+}
+
+@inline(always)
+fn put_speeds(mut block: [f32], vx: simd<f32, 4>, vy: simd<f32, 4>, vz: simd<f32, 4>) {
+    put(mut block, 16, vx)
+    put(mut block, 20, vy)
+    put(mut block, 24, vz)
+}
+
+@inline(always)
+fn lane(v: simd<f32, 4>, i: u64) -> f32 { std.simd.f32x4.lane(v, i) }
+
+@inline(always)
+fn four(a: f32, b: f32, c: f32, d: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a, b, c, d]) }
+
+@inline(always)
+fn blend(a: simd<f32, 4>, b: simd<f32, 4>, t: simd<f32, 4>) -> simd<f32, 4> { a + (b - a) * t }
+
+@inline(always)
+fn pick(when: simd<bool, 4>, a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(when, a, b) }
+
+@inline(always)
+fn within(v: simd<f32, 4>, lo: simd<f32, 4>, hi: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.min(std.simd.f32x4.max(v, lo), hi)
+}
+
+// Four out of two times four: the lanes of a and b side by side, every other lane, or the first or last halves.
+@inline(always)
+fn zip_low(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { four(lane(a, 0), lane(b, 0), lane(a, 1), lane(b, 1)) }
+
+@inline(always)
+fn zip_high(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { four(lane(a, 2), lane(b, 2), lane(a, 3), lane(b, 3)) }
+
+@inline(always)
+fn evens(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { four(lane(a, 0), lane(a, 2), lane(b, 0), lane(b, 2)) }
+
+@inline(always)
+fn odds(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { four(lane(a, 1), lane(a, 3), lane(b, 1), lane(b, 3)) }
+
+@inline(always)
+fn heads(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { four(lane(a, 0), lane(a, 1), lane(b, 0), lane(b, 1)) }
+
+@inline(always)
+fn tails(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { four(lane(a, 2), lane(a, 3), lane(b, 2), lane(b, 3)) }
+
+/// From here on an f32 has no room for fractions, and its lowest bits are a whole number.
+const WHOLE: f32 = 8388608.0
+
+/// Rounds down. A whole number may end up one lower, with a fraction of 1. Between grid points that is the same.
+@inline(always)
+fn floor(v: simd<f32, 4>) -> simd<f32, 4> { (v + wide(WHOLE - 0.5)) - wide(WHOLE) }
+
+/// Whole numbers in `v`, ready for `index`.
+@inline(always)
+fn whole(v: simd<f32, 4>) -> simd<f32, 4> { v + wide(WHOLE) }
+
+@inline(always)
+fn index(v: simd<f32, 4>, i: u64) -> u64 { (lane(v, i).to_bits() & 0x7fffffu32).to_u64() }
+
+/// Where four particles are on the grid. The flow along x lives in the middle of the x faces, so for `u` the
+/// grid is shifted by half a cell along y and z, and so on. `u`, `v`, `w` and `mid` are the lowest of the eight
+/// faces or cell centres around a particle, `cell` is the one it is in, on the chess board of the pressure solver.
+/// (x, y, z) is how far it is past a corner of the grid and (hx, hy, hz) how far past a centre.
+struct Places {
+    u: simd<f32, 4>, v: simd<f32, 4>, w: simd<f32, 4>, mid: simd<f32, 4>, cell: simd<f32, 4>,
+    x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, hx: simd<f32, 4>, hy: simd<f32, 4>, hz: simd<f32, 4>,
+}
+
+@inline(always)
+fn places(p: Particles, g: Grid) -> Places {
+    let h = halves(g)
+    let half = wide(0.5)
+    let row = wide(g.row.to_f32())
+    let slab = wide(g.slab.to_f32())
+    let x = p.x - half
+    let y = p.y - half
+    let z = p.z - half
+    let i = floor(p.x)
+    let j = floor(p.y)
+    let k = floor(p.z)
+    let hi = floor(x)
+    let hj = floor(y)
+    let hk = floor(z)
+    let high = j * row
+    let deep = hk * slab
+    let low = hj * row
+    // Half a whole number plus a quarter is safe to round down.
+    let quarter = wide(0.25)
+    let sum = i + j + k
+    let black = sum - floor(sum * half + quarter) * wide(2.0)
+    let cell = black * wide(h.len.to_f32()) + k * wide(h.slab.to_f32()) + j * wide(h.row.to_f32()) + floor(i * half + quarter)
+    Places {
+        u: whole(i + low + deep), v: whole(hi + high + deep), w: whole(hi + low + k * slab),
+        mid: whole(hi + low + deep), cell: whole(cell),
+        x: p.x - i, y: p.y - j, z: p.z - k, hx: x - hi, hy: y - hj, hz: z - hk,
+    }
 }
 
 @inline(always)
@@ -122,57 +235,90 @@ pub fn letter(xy: [f32], loops: [u32], mut shape: [f32], nx: u32, ny: u32, cell_
 @inline(always) @overflow(wrap)
 fn map_row(g: Grid) -> u64 { g.nx * 8 + 1 }
 
-/// The nearest point of the letter: how far it is, negative inside, and the direction away from it.
+/// The nearest point of the letter for four places: how far it is, negative inside, and the direction away from it.
 @derive(Copy)
-struct Near { d: f32, x: f32, y: f32, z: f32 }
+struct Near { d: simd<f32, 4>, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
 
 /// The letter is its outline, extruded by `half` to both sides of the middle of the tank.
 @inline(always) @overflow(wrap)
-fn nearest(shape: [f32], half: f32, x: f32, y: f32, z: f32, g: Grid) -> Near {
-    let i = (x * FINE).to_u32()
-    let j = (y * FINE).to_u32()
-    let fx = x * FINE - i.to_f32()
-    let fy = y * FINE - j.to_f32()
-    let at = i.to_u64() + j.to_u64() * map_row(g)
-    let up = at + map_row(g)
-    let low = shape[at] + (shape[at + 1] - shape[at]) * fx
-    let high = shape[up] + (shape[up + 1] - shape[up]) * fx
-    let flat = low + (high - low) * fy
-    let gx = (shape[at + 1] - shape[at]) * (1.0 - fy) + (shape[up + 1] - shape[up]) * fy
-    let gy = high - low
-    let len = (gx * gx + gy * gy).sqrt() + 0.00001
-    let side = z - g.nz.to_f32() * 0.5
-    let deep = side.abs() - half
-    let out: f32 = if side < 0.0 { -1.0 } else { 1.0 }
-    if flat > 0.0 && deep > 0.0 {
-        let d = (flat * flat + deep * deep).sqrt()
-        Near { d: d, x: gx / len * flat / d, y: gy / len * flat / d, z: out * deep / d }
-    } else if flat > deep {
-        Near { d: flat, x: gx / len, y: gy / len, z: 0.0 }
-    } else {
-        Near { d: deep, x: 0.0, y: 0.0, z: out }
+fn nearest(shape: [f32], half: f32, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, g: Grid) -> Near {
+    let zero = wide(0.0)
+    let i = floor(x * wide(FINE))
+    let j = floor(y * wide(FINE))
+    let at = whole(i + j * wide(map_row(g).to_f32()))
+    let flat = square(shape, at, map_row(g), x * wide(FINE) - i, y * wide(FINE) - j)
+    let len = std.simd.f32x4.sqrt(flat.x * flat.x + flat.y * flat.y) + wide(0.00001)
+    let side = z - wide(g.nz.to_f32() * 0.5)
+    let out = pick(side < zero, wide(-1.0), wide(1.0))
+    let deep = side * out - wide(half)
+
+    // Beside the outline, in front of the letter, or around the edge between the two.
+    let edge = (flat.value > zero) & (deep > zero)
+    let face = deep >= flat.value
+    let far = std.simd.f32x4.sqrt(flat.value * flat.value + deep * deep) + wide(0.0000001)
+    let beside = pick(edge, flat.value / far, pick(face, zero, wide(1.0))) / len
+    Near {
+        d: pick(edge, far, std.simd.f32x4.max(flat.value, deep)),
+        x: flat.x * beside, y: flat.y * beside, z: out * pick(edge, deep / far, pick(face, wide(1.0), zero)),
     }
+}
+
+/// A field between its samples at four places, and how it rises there along x and y.
+@derive(Copy)
+struct Slope { value: simd<f32, 4>, x: simd<f32, 4>, y: simd<f32, 4> }
+
+/// `at` are the lowest of the four samples around each place, (x, y) is how far past them it is.
+@inline(always)
+fn square(field: [f32], at: simd<f32, 4>, row: u64, x: simd<f32, 4>, y: simd<f32, 4>) -> Slope {
+    let ab = two_squares(field, index(at, 0), index(at, 1), row)
+    let cd = two_squares(field, index(at, 2), index(at, 3), row)
+    slope(ab.low, ab.high, cd.low, cd.high, x, y)
+}
+
+/// Two samples on the lower and two on the upper side of two places a and b, each in the order a, b, a, b.
+@derive(Copy)
+struct Squares { low: simd<f32, 4>, high: simd<f32, 4> }
+
+@inline(always) @overflow(wrap)
+fn two_squares(field: [f32], a: u64, b: u64, row: u64) -> Squares {
+    let near = field[a..a + row + 4]
+    let far = field[b..b + row + 4]
+    Squares { low: zip_low(load(near, 0), load(far, 0)), high: zip_low(load(near, row), load(far, row)) }
+}
+
+@inline(always)
+fn slope(low_ab: simd<f32, 4>, high_ab: simd<f32, 4>, low_cd: simd<f32, 4>, high_cd: simd<f32, 4>, x: simd<f32, 4>, y: simd<f32, 4>) -> Slope {
+    let rise_ab = high_ab - low_ab
+    let rise_cd = high_cd - low_cd
+    let ab = low_ab + rise_ab * heads(y, y)
+    let cd = low_cd + rise_cd * tails(y, y)
+    let left = heads(ab, cd)
+    let along = tails(ab, cd) - left
+    Slope { value: left + along * x, x: along, y: blend(heads(rise_ab, rise_cd), tails(rise_ab, rise_cd), x) }
 }
 
 /// How much of a box around (x, y, z) the letter leaves free, from 0 to 1. A size of 0 makes it a face.
 @overflow(wrap)
 fn free(shape: [f32], half: f32, x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f32, g: Grid) -> f32 {
-    let middle = nearest(shape, half, x, y, z, g).d
+    let middle = lane(nearest(shape, half, wide(x), wide(y), wide(z), g).d, 0)
     if middle > 1.0 { return 1.0 }
     if middle < -1.0 { return 0.0 }
     let sum: f32 = 0.0
-    for i in 0..27 {
+    for i in 0..9 {
         let ox = ((i % 3).to_f32() - 1.0) / 3.0
-        let oy = ((i / 3 % 3).to_f32() - 1.0) / 3.0
-        let oz = ((i / 9).to_f32() - 1.0) / 3.0
-        sum += clamp(nearest(shape, half, x + ox * sx, y + oy * sy, z + oz * sz, g).d * 3.0 + 0.5, 0.0, 1.0)
+        let oy = ((i / 3).to_f32() - 1.0) / 3.0
+        let near = nearest(shape, half, wide(x + ox * sx), wide(y + oy * sy), four(z - sz / 3.0, z, z + sz / 3.0, z), g)
+        let part = within(near.d * wide(3.0) + wide(0.5), wide(0.0), wide(1.0))
+        sum += lane(part, 0) + lane(part, 1) + lane(part, 2)
     }
     sum / 27.0
 }
 
 /// Cells with less room than this take no part in the flow.
+const SOLID: f32 = 0.05
+
 @inline(always)
-fn solid(open: f32) -> bool { open <= 0.05 }
+fn solid(open: f32) -> bool { open <= SOLID }
 
 /// Works out what is open: the part of every cell, and of the faces on its lower sides, that is neither
 /// wall nor letter. Faces buried in the letter stay open a crack, so blood beside them can slide. No more
@@ -217,21 +363,24 @@ fn random(seed: u32) -> f32 {
     (((b >> 22u32) ^ b) >> 8u32).to_f32() / 16777216.0
 }
 
-/// Fills `pos` and `vel` with new particles that fall from the top of the shaft, in a disc around (x, z).
+/// Fills `parts` with new particles that fall from the top of the shaft, in a disc around (x, z). `first` is how
+/// many there are already.
 @export("bath_pour") @overflow(wrap)
-pub fn pour(mut pos: [f32], mut vel: [f32], x: f32, z: f32, radius: f32, speed: f32, dt: f32, ny: u32, seed: u32) {
-    let n = pos.len() / 3
-    for i in 0..n {
+pub fn pour(mut parts: [f32], first: u32, x: f32, z: f32, radius: f32, speed: f32, dt: f32, ny: u32, seed: u32) {
+    for i in 0..parts.len() / 8 {
         let s = seed + i.to_u32() * 4u32
         let r = random(s).sqrt() * radius
         let a = random(s + 1u32) * 6.2831853
-        let b = i * 3
-        pos[b] = x + r * std.f32.cos(a)
-        pos[b + 1] = ny.to_f32() - 1.01 - random(s + 2u32) * speed * dt
-        pos[b + 2] = z + r * std.f32.sin(a)
-        vel[b] = (random(s + 3u32) - 0.5) * speed * 0.1
-        vel[b + 1] = -speed
-        vel[b + 2] = (random(s + 2u32) - 0.5) * speed * 0.1
+        let own = (first + i.to_u32()).to_f32() * 0.618034
+        let b = i / 4 * FOUR + i % 4
+        parts[b] = x + r * std.f32.cos(a)
+        parts[b + 4] = ny.to_f32() - 1.01 - random(s + 2u32) * speed * dt
+        parts[b + 8] = z + r * std.f32.sin(a)
+        parts[b + 12] = 0.0
+        parts[b + 16] = (random(s + 3u32) - 0.5) * speed * 0.1
+        parts[b + 20] = -speed
+        parts[b + 24] = (random(s + 2u32) - 0.5) * speed * 0.1
+        parts[b + 28] = own - own.floor()
     }
 }
 
@@ -240,28 +389,24 @@ pub fn pour(mut pos: [f32], mut vel: [f32], x: f32, z: f32, radius: f32, speed: 
 /// Blood bounces off the ball: what got into it is put back on its surface, and what still flies towards it
 /// is turned around. The ball is at (x, y, z) and moves at (vx, vy, vz). `bounce` 0 only stops the blood.
 @export("bath_ball") @overflow(wrap)
-pub fn ball(mut pos: [f32], mut vel: [f32], x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, radius: f32, bounce: f32) {
-    let n = pos.len() / 3
-    for i in 0..n {
-        let b = i * 3
-        let dx = pos[b] - x
-        let dy = pos[b + 1] - y
-        let dz = pos[b + 2] - z
-        let square = dx * dx + dy * dy + dz * dz + 0.00001
-        if square < radius * radius {
-            let len = square.sqrt()
-            let out = radius / len
-            pos[b] = x + dx * out
-            pos[b + 1] = y + dy * out
-            pos[b + 2] = z + dz * out
-            let into = ((vel[b] - vx) * dx + (vel[b + 1] - vy) * dy + (vel[b + 2] - vz) * dz) / len
-            if into < 0.0 {
-                let turn = into * (1.0 + bounce) / len
-                vel[b] -= dx * turn
-                vel[b + 1] -= dy * turn
-                vel[b + 2] -= dz * turn
-            }
+pub fn ball(mut parts: [f32], x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, radius: f32, bounce: f32) {
+    let at: u64 = 0
+    while at + FOUR <= parts.len() {
+        let p = take(parts[at..at + FOUR])
+        let dx = p.x - wide(x)
+        let dy = p.y - wide(y)
+        let dz = p.z - wide(z)
+        let square = dx * dx + dy * dy + dz * dz + wide(0.00001)
+        let hit = square < wide(radius * radius)
+        if hit.any() {
+            let len = std.simd.f32x4.sqrt(square)
+            let out = pick(hit, wide(radius) / len - wide(1.0), wide(0.0))
+            put_places(mut parts[at..at + FOUR], p.x + dx * out, p.y + dy * out, p.z + dz * out)
+            let into = (p.vx - wide(vx)) * dx + (p.vy - wide(vy)) * dy + (p.vz - wide(vz)) * dz
+            let turn = pick(hit & (into < wide(0.0)), into * wide(1.0 + bounce) / square, wide(0.0))
+            put_speeds(mut parts[at..at + FOUR], p.vx - dx * turn, p.vy - dy * turn, p.vz - dz * turn)
         }
+        at += FOUR
     }
 }
 
@@ -269,24 +414,24 @@ pub fn ball(mut pos: [f32], mut vel: [f32], x: f32, y: f32, z: f32, vx: f32, vy:
 /// all the way through the tank. The ray goes from (ax, ay, az) a moment ago to
 /// (bx, by, bz) now, both of length 1. It drags the blood within `radius` along with it.
 @export("bath_stir") @overflow(wrap)
-pub fn stir(pos: [f32], mut vel: [f32], ex: f32, ey: f32, ez: f32, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, radius: f32, dt: f32, grip: f32) {
-    let n = pos.len() / 3
-    for i in 0..n {
-        let b = i * 3
-        let px = pos[b] - ex
-        let py = pos[b + 1] - ey
-        let pz = pos[b + 2] - ez
-        let t = px * bx + py * by + pz * bz
-        let dx = px - bx * t
-        let dy = py - by * t
-        let dz = pz - bz * t
-        let near = 1.0 - (dx * dx + dy * dy + dz * dz) / (radius * radius)
-        if near > 0.0 {
-            let w = near * grip
-            vel[b] += ((bx - ax) * t / dt - vel[b]) * w
-            vel[b + 1] += ((by - ay) * t / dt - vel[b + 1]) * w
-            vel[b + 2] += ((bz - az) * t / dt - vel[b + 2]) * w
+pub fn stir(mut parts: [f32], ex: f32, ey: f32, ez: f32, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, radius: f32, dt: f32, grip: f32) {
+    let at: u64 = 0
+    while at + FOUR <= parts.len() {
+        let p = take(parts[at..at + FOUR])
+        let px = p.x - wide(ex)
+        let py = p.y - wide(ey)
+        let pz = p.z - wide(ez)
+        let t = px * wide(bx) + py * wide(by) + pz * wide(bz)
+        let dx = px - t * wide(bx)
+        let dy = py - t * wide(by)
+        let dz = pz - t * wide(bz)
+        let near = wide(1.0) - (dx * dx + dy * dy + dz * dz) * wide(1.0 / (radius * radius))
+        if (near > wide(0.0)).any() {
+            let w = std.simd.f32x4.max(near, wide(0.0)) * wide(grip)
+            put_speeds(mut parts[at..at + FOUR],
+                blend(p.vx, t * wide((bx - ax) / dt), w), blend(p.vy, t * wide((by - ay) / dt), w), blend(p.vz, t * wide((bz - az) / dt), w))
         }
+        at += FOUR
     }
 }
 
@@ -354,351 +499,548 @@ fn narrow(area: f32, closed: bool, free: f32) -> f32 {
 
 // ---- one step ----
 
+/// Copies the particles from `parts` to `sorted`, cell by cell. Blood that is close together is then close in
+/// memory too. It gets mixed up slowly, so once in a while is enough. `starts` is scratch.
+@export("bath_sort") @overflow(wrap)
+pub fn sort(parts: [f32], mut sorted: [f32], mut starts: [u32], nx: u32, ny: u32, nz: u32) {
+    let g = grid(nx, ny, nz)
+    for start in mut starts { start = 0u32 }
+    for i in 0..parts.len() / 8 { starts[cell_of(parts, i, g)] += 1u32 }
+    let sum: u32 = 0u32
+    for start in mut starts {
+        let here = start
+        start = sum
+        sum += here
+    }
+    for i in 0..parts.len() / 8 {
+        let cell = cell_of(parts, i, g)
+        let to = starts[cell].to_u64()
+        starts[cell] += 1u32
+        for n in 0..8 { sorted[to / 4 * FOUR + to % 4 + n * 4] = parts[i / 4 * FOUR + i % 4 + n * 4] }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn cell_of(parts: [f32], i: u64, g: Grid) -> u64 {
+    let b = i / 4 * FOUR + i % 4
+    parts[b].to_u32().to_u64() + parts[b + 4].to_u32().to_u64() * g.row + parts[b + 8].to_u32().to_u64() * g.slab
+}
+
 /// Motion, gravity, and collisions with the walls, the grate and the letter. Gravity only counts from the next
 /// step on, when the pressure has had its say. Otherwise a pool would drop a little and bounce back all the time. The bars of the grate run
 /// along z at the height `bar_y`, one in the middle of every `gap` counted from `middle`.
 /// Where the tank is full, every particle has its own height to rest at within the lowest cell. If they all
 /// lay right on the floor, where the flow is 0, nothing would lift them and the pool would sink into itself.
 @export("bath_move") @overflow(wrap)
-pub fn move_particles(mut pos: [f32], mut vel: [f32], around: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, roof: f32, left: f32, right: f32, back: f32, front: f32, bar_y: f32, bar: f32, gap: f32, middle: f32) {
+pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, roof: f32, left: f32, right: f32, back: f32, front: f32, bar_y: f32, bar: f32, gap: f32, middle: f32) {
     let g = grid(nx, ny, nz)
-    let lo = 1.0 + GAP
-    let hy = g.ny.to_f32() - 1.0 - GAP
-    let n = pos.len() / 3
-    for i in 0..n {
-        let b = i * 3
-        let vx = vel[b]
-        let vy = vel[b + 1] - gravity * dt
-        let vz = vel[b + 2]
-        let pace = vx * vx + vel[b + 1] * vel[b + 1] + vz * vz
-        let go = dt * pace / (pace + YIELD * YIELD)
-        let x = pos[b] + vx * go
-        let own = i.to_f32() * 0.618034
-        let ground = lo + (own - own.floor()) * 0.85 * around[i]
-        let y = clamp(pos[b + 1] + vel[b + 1] * go, ground, hy)
-        let z = pos[b + 2] + vz * go
+    let zero = wide(0.0)
+    let one = wide(1.0)
+    let lo = wide(1.0 + GAP)
+    let top = wide(g.ny.to_f32() - 1.0 - GAP)
+    let ceiling = wide(roof)
+    let at: u64 = 0
+    while at + FOUR <= parts.len() {
+        let p = take(parts[at..at + FOUR])
+        let pace = p.vx * p.vx + p.vy * p.vy + p.vz * p.vz
+        let go = wide(dt) * pace / (pace + wide(YIELD * YIELD))
+        let ground = lo + p.own * p.around * wide(0.85)
+        let vx = p.vx
+        let vy = p.vy - wide(gravity * dt)
+        let vz = p.vz
+        let x = p.x + p.vx * go
+        let y = within(p.y + p.vy * go, ground, top)
+        let z = p.z + p.vz * go
 
         // In the shaft its walls are the limit. From below only the hatch lets blood through.
-        let up = y > roof && pos[b + 1] > roof
-        if y > roof && !up && (x < left || x > right || z < back || z > front) {
-            y = roof
-            vy = 0.0
-        }
-        let lx = if up { left + GAP } else { lo }
-        let hx = if up { right - GAP } else { g.nx.to_f32() - lo }
-        let lz = if up { back + GAP } else { lo }
-        let hz = if up { front - GAP } else { g.nz.to_f32() - lo }
-        x = clamp(x, lx, hx)
-        z = clamp(z, lz, hz)
+        let above = y > ceiling
+        let up = above & (p.y > ceiling)
+        let beside = (x < wide(left)) | (x > wide(right)) | (z < wide(back)) | (z > wide(front))
+        let stopped = above & (p.y <= ceiling) & beside
+        y = pick(stopped, ceiling, y)
+        vy = pick(stopped, zero, vy)
+        let lx = pick(up, wide(left + GAP), lo)
+        let hx = pick(up, wide(right - GAP), wide(g.nx.to_f32() - 1.0 - GAP))
+        let lz = pick(up, wide(back + GAP), lo)
+        let hz = pick(up, wide(front - GAP), wide(g.nz.to_f32() - 1.0 - GAP))
+        x = within(x, lx, hx)
+        z = within(z, lz, hz)
 
-        let by = y - bar_y
-        if by.abs() < bar {
-            let off = (x - middle) / gap
-            let bx = (off - off.floor() - 0.5) * gap
-            let square = bx * bx + by * by + 0.00001
-            if square < bar * bar {
-                let out = bar / square.sqrt() - 1.0
-                x = clamp(x + bx * out, lx, hx)
-                y += by * out
-                let into = std.f32.min((vx * bx + vy * by) / square, 0.0)
-                vx -= bx * into
-                vy -= by * into
-            }
+        let by = y - wide(bar_y)
+        if (by * by < wide(bar * bar)).any() {
+            let off = (x - wide(middle)) * wide(1.0 / gap) + wide(64.0)
+            let bx = (off - floor(off) - wide(0.5)) * wide(gap)
+            let square = bx * bx + by * by + wide(0.00001)
+            let hit = square < wide(bar * bar)
+            let out = pick(hit, wide(bar) / std.simd.f32x4.sqrt(square) - one, zero)
+            x = within(x + bx * out, lx, hx)
+            y = y + by * out
+            let into = pick(hit, std.simd.f32x4.min((vx * bx + vy * by) / square, zero), zero)
+            vx = vx - bx * into
+            vy = vy - by * into
         }
 
-        let close = nearest(shape, half, x, y, z, g)
-        if close.d < 1.0 {
-            let w = 1.0 - std.f32.max(close.d, 0.0)
-            let keep = 1.0 - FRICTION * dt * w
-            let stop = w * STICK * STICK / (pace + STICK * STICK)
-            vx -= vel[b] * stop
-            vy -= vel[b + 1] * stop
-            vz -= vel[b + 2] * stop
-            // Only a film clings. In a pool the pull would squeeze the blood against the letter and make it tremble.
-            let cling = ADHESION * gravity * dt * w * (1.0 - around[i])
-            vx = vx * keep - close.x * cling
-            vy = vy * keep - close.y * cling
-            vz = vz * keep - close.z * cling
-            if close.d < SKIN {
+        // Most blood is nowhere near the letter: look along z first, that is cheap.
+        let side = z - wide(g.nz.to_f32() * 0.5)
+        if (side * side < wide((half + 1.0) * (half + 1.0))).any() {
+            let close = nearest(shape, half, x, y, z, g)
+            if (close.d < one).any() {
+                let w = std.simd.f32x4.max(one - std.simd.f32x4.max(close.d, zero), zero)
+                let keep = one - wide(FRICTION * dt) * w
+                let stop = w * wide(STICK * STICK) / (pace + wide(STICK * STICK))
+                // Only a film clings. In a pool the pull would squeeze the blood against the letter and make it tremble.
+                let cling = wide(ADHESION * gravity * dt) * w * (one - p.around)
+                vx = (vx - p.vx * stop) * keep - close.x * cling
+                vy = (vy - p.vy * stop) * keep - close.y * cling
+                vz = (vz - p.vz * stop) * keep - close.z * cling
                 // Push out and take away the speed into the surface.
-                let out = SKIN - close.d
-                x = clamp(x + close.x * out, lx, hx)
-                y = clamp(y + close.y * out, ground, hy)
-                z = clamp(z + close.z * out, lz, hz)
-                let into = std.f32.min(vx * close.x + vy * close.y + vz * close.z, 0.0)
-                vx -= close.x * into
-                vy -= close.y * into
-                vz -= close.z * into
+                let hit = close.d < wide(SKIN)
+                let out = pick(hit, wide(SKIN) - close.d, zero)
+                x = within(x + close.x * out, lx, hx)
+                y = within(y + close.y * out, ground, top)
+                z = within(z + close.z * out, lz, hz)
+                let into = pick(hit, std.simd.f32x4.min(vx * close.x + vy * close.y + vz * close.z, zero), zero)
+                vx = vx - close.x * into
+                vy = vy - close.y * into
+                vz = vz - close.z * into
             }
         }
-        if x <= lx || x >= hx { vx = 0.0 }
-        if y <= ground || y >= hy { vy = 0.0 }
-        if z <= lz || z >= hz { vz = 0.0 }
-        pos[b] = x
-        pos[b + 1] = y
-        pos[b + 2] = z
-        vel[b] = vx
-        vel[b + 1] = vy
-        vel[b + 2] = vz
+        put_places(mut parts[at..at + FOUR], x, y, z)
+        put_speeds(mut parts[at..at + FOUR],
+            pick((x <= lx) | (x >= hx), zero, vx), pick((y <= ground) | (y >= top), zero, vy), pick((z <= lz) | (z >= hz), zero, vz))
+        at += FOUR
     }
 }
 
-/// Spreads one velocity component over the faces it lives on. (ox, oy, oz) is the offset of those faces.
+/// Spreads the velocity `value` of a particle over the eight faces around it, together with its weight there. Two
+/// faces next to each other along x are four numbers, so it takes four additions. `at` is the lowest face, and
+/// `x` holds how far past it the particle is from the right (twice) and from the left (twice).
+@inline(always) @overflow(wrap)
+fn spread(mut field: [f32], at: u64, x: simd<f32, 4>, y: f32, z: f32, value: f32, g: Grid) {
+    let pair = x * (wide(value) * four(1.0, 0.0, 1.0, 0.0) + four(0.0, 1.0, 0.0, 1.0))
+    let far = pair * wide(z)
+    let near = pair - far
+    let near1 = near * wide(y)
+    let far1 = far * wide(y)
+    add_square(mut field[at * 2..(at + g.slab + g.row) * 2 + 4], near - near1, near1, far - far1, far1, g.row * 2, g.slab * 2)
+}
+
+/// Adds to four places with one bounds check: `field` starts at the first of them.
+@inline(always) @overflow(wrap)
+fn add_square(mut field: [f32], a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, row: u64, slab: u64) {
+    add(mut field, 0, a)
+    add(mut field, row, b)
+    add(mut field, slab, c)
+    add(mut field, slab + row, d)
+}
+
+/// Counts two particles in at the eight cell centres around each. `low` and `high` are their shares of the two
+/// centres on the lower and on the upper side, first those of particle a. `z` is how far past them they are, twice each.
+@inline(always) @overflow(wrap)
+fn count_in(mut density: [f32], a: u64, b: u64, low: simd<f32, 4>, high: simd<f32, 4>, z: simd<f32, 4>, g: Grid) {
+    let zero = wide(0.0)
+    let low_far = low * z
+    let high_far = high * z
+    let low_near = low - low_far
+    let high_near = high - high_far
+    add_square(mut density[a..a + g.slab + g.row + 4], heads(low_near, zero), heads(high_near, zero), heads(low_far, zero), heads(high_far, zero), g.row, g.slab)
+    add_square(mut density[b..b + g.slab + g.row + 4], tails(low_near, zero), tails(high_near, zero), tails(low_far, zero), tails(high_far, zero), g.row, g.slab)
+}
+
+@inline(always)
+fn add(mut field: [f32], at: u64, what: simd<f32, 4>) {
+    std.simd.f32x4.store_slice(load(field, at) + what, mut field, at)
+}
+
+fn clear(mut field: [f32]) {
+    for x in mut field { x = 0.0 }
+}
+
+/// Turns momentum and weight into a flow. The new flow starts as the old one, but stops at closed faces.
+/// `flow` gets what leaves every cell through these faces. `step` is the way to the next face.
 @overflow(wrap)
-fn splat(pos: [f32], vel: [f32], axis: u64, ox: f32, oy: f32, oz: f32, g: Grid, mut field: [f32], mut weight: [f32]) {
-    for i in 0..g.len {
-        field[i] = 0.0
-        weight[i] = 0.0
+fn settle(mut field: [f32], area: [f32], mut flow: [f32], step: u64) {
+    let zero = wide(0.0)
+    let i: u64 = 0
+    while i + 4 <= area.len() {
+        let a = load(field, i * 2)
+        let b = load(field, i * 2 + 4)
+        let weight = odds(a, b)
+        if (weight > zero).any() {
+            let old = evens(a, b) / std.simd.f32x4.max(weight, wide(0.000001))
+            let space = load(area, i)
+            let new = pick(space > zero, old, zero)
+            put(mut field, i * 2, zip_low(new, old))
+            put(mut field, i * 2 + 4, zip_high(new, old))
+            if (space > zero).any() {
+                add(mut flow, i, zero - new * space)
+                add(mut flow, i - step, new * space)
+            }
+        }
+        i += 4
     }
-    let n = pos.len() / 3
-    for i in 0..n {
-        let b = i * 3
-        let s = spot(pos[b] - ox, pos[b + 1] - oy, pos[b + 2] - oz, g)
-        let v = vel[b + axis]
-        let x0 = 1.0 - s.x
-        let y0 = 1.0 - s.y
-        let z0 = 1.0 - s.z
-        let at = s.at
-        add(mut field, mut weight, at, x0 * y0 * z0, s.x * y0 * z0, v)
-        add(mut field, mut weight, at + g.row, x0 * s.y * z0, s.x * s.y * z0, v)
-        add(mut field, mut weight, at + g.slab, x0 * y0 * s.z, s.x * y0 * s.z, v)
-        add(mut field, mut weight, at + g.slab + g.row, x0 * s.y * s.z, s.x * s.y * s.z, v)
+}
+
+/// What was counted for the walls counts for the cells inside, or blood would pile up there unnoticed.
+@overflow(wrap)
+fn fold(mut density: [f32], g: Grid) {
+    for i in 0..g.ny * g.nz {
+        let start = i * g.row
+        density[start + 1] += density[start]
+        density[start + g.nx - 2] += density[start + g.nx - 1]
     }
+    for k in 0..g.nz {
+        let start = k * g.slab
+        let end = start + g.slab - g.row
+        for i in 0..g.nx {
+            density[start + g.row + i] += density[start + i]
+            density[end - g.row + i] += density[end + i]
+        }
+    }
+    let end = g.len - g.slab
+    for i in 0..g.slab {
+        density[g.slab + i] += density[i]
+        density[end - g.slab + i] += density[end + i]
+    }
+}
+
+/// Moves the particle velocities onto the grid and counts the particles around every cell. `full` gets how
+/// full every cell looks, from 0 to 1, and `flow` how much leaves it. `blood` is 1 for every cell with blood in
+/// it, on the chess board of the pressure solver.
+@export("bath_to_grid") @overflow(wrap)
+pub fn to_grid(parts: [f32], open: [f32], au: [f32], av: [f32], aw: [f32], mut u: [f32], mut v: [f32], mut w: [f32], mut full: [f32], mut density: [f32], mut flow: [f32], mut blood: [f32], nx: u32, ny: u32, nz: u32) {
+    let g = grid(nx, ny, nz)
+    clear(mut u)
+    clear(mut v)
+    clear(mut w)
+    clear(mut density)
+    clear(mut flow)
+    clear(mut blood)
+    let one = wide(1.0)
+    let at: u64 = 0
+    while at + FOUR <= parts.len() {
+        let block = take(parts[at..at + FOUR])
+        let p = places(block, g)
+        let x0 = one - p.x
+        let hx0 = one - p.hx
+        for i in 0..4 {
+            let x = four(lane(x0, i), lane(x0, i), lane(p.x, i), lane(p.x, i))
+            let hx = four(lane(hx0, i), lane(hx0, i), lane(p.hx, i), lane(p.hx, i))
+            spread(mut u, index(p.u, i), x, lane(p.hy, i), lane(p.hz, i), lane(block.vx, i), g)
+            spread(mut v, index(p.v, i), hx, lane(p.y, i), lane(p.hz, i), lane(block.vy, i), g)
+            spread(mut w, index(p.w, i), hx, lane(p.hy, i), lane(p.z, i), lane(block.vz, i), g)
+            blood[index(p.cell, i)] = 1.0
+        }
+        let left_high = hx0 * p.hy
+        let right_high = p.hx * p.hy
+        let left_low = hx0 - left_high
+        let right_low = p.hx - right_high
+        count_in(mut density, index(p.mid, 0), index(p.mid, 1), zip_low(left_low, right_low), zip_low(left_high, right_high), zip_low(p.hz, p.hz), g)
+        count_in(mut density, index(p.mid, 2), index(p.mid, 3), zip_high(left_low, right_low), zip_high(left_high, right_high), zip_high(p.hz, p.hz), g)
+        at += FOUR
+    }
+    fold(mut density, g)
+    settle(mut u, au, mut flow, 1)
+    settle(mut v, av, mut flow, g.row)
+    settle(mut w, aw, mut flow, g.slab)
+    let i: u64 = 0
+    while i + 4 <= full.len() {
+        let space = load(open, i)
+        put(mut full, i, pick(space > wide(SOLID), std.simd.f32x4.min(load(density, i) / (space * wide(REST)), one), wide(WET)))
+        i += 4
+    }
+}
+
+// ---- pressure ----
+
+/// The pressure is kept like the squares of a chess board: first all the red cells, then all the black ones.
+/// Red cells only touch black ones and the other way round, so four of a colour can be solved at once.
+/// Cell (i, j, k) is red if i + j + k is even, and number i / 2 in its row. Rows are padded to whole blocks of four.
+@derive(Copy)
+struct Halves { row: u64, slab: u64, len: u64 }
+
+@overflow(wrap)
+fn halves(g: Grid) -> Halves {
+    let row = ((g.nx + 1) / 2 + 3) / 4 * 4
+    Halves { row: row, slab: row * g.ny, len: row * g.ny * g.nz }
+}
+
+/// Works out a block of four cells of one colour, the first of them is `cell`: how much every neighbour counts, and
+/// the flow out of the cell. Faces that are all but closed do not let pressure through. `on` says which cells have
+/// blood in them. Returns which of those take part.
+@inline(always) @overflow(wrap)
+fn prepare(open: [f32], au: [f32], av: [f32], aw: [f32], moved: [f32], density: [f32], flow: [f32], mut block: [f32], cell: u64, on: simd<bool, 4>, stiffness: f32, g: Grid) -> simd<bool, 4> {
+    let zero = wide(0.0)
+    let space = every_other(open, cell)
+    let near = load(au, cell)
+    let far = load(au, cell + 4)
+    let left = evens(near, far)
+    let right = odds(near, far)
+    let below = every_other(av, cell)
+    let above = every_other(av, cell + g.row)
+    let back = every_other(aw, cell)
+    let front = every_other(aw, cell + g.slab)
+    let ways = left + right + below + above + back + front
+    let part = on & (space > wide(SOLID)) & (ways > wide(0.05))
+    // Without a limit, blood that got squeezed would burst apart, meet again and never come to rest.
+    let crowd = within(every_other(density, cell) * wide(1.0 / REST) - space, zero, wide(0.5)) * space
+    let out = every_other(flow, cell) + every_other(moved, cell) - crowd * wide(stiffness)
+    let share = pick(part, wide(RELAX) / ways, zero)
+    put(mut block, 0, passes(left) * share)
+    put(mut block, 4, passes(right) * share)
+    put(mut block, 8, passes(below) * share)
+    put(mut block, 12, passes(above) * share)
+    put(mut block, 16, passes(back) * share)
+    put(mut block, 20, passes(front) * share)
+    put(mut block, 24, out * share)
+    part
 }
 
 @inline(always) @overflow(wrap)
-fn add(mut field: [f32], mut weight: [f32], at: u64, a: f32, b: f32, v: f32) {
-    field[at] += a * v
-    field[at + 1] += b * v
-    weight[at] += a
-    weight[at + 1] += b
-}
+fn every_other(field: [f32], at: u64) -> simd<f32, 4> { evens(load(field, at), load(field, at + 4)) }
 
-/// Lets blood slide along the walls: the layer inside them copies the flow right next to it, along the wall.
-@overflow(wrap)
-fn slip(mut field: [f32], axis: u64, g: Grid) {
-    for i in 0..g.len {
-        let x = i % g.row
-        let y = i / g.row % g.ny
-        let z = i / g.slab
-        let from = i
-        if axis != 0 {
-            if x == 0 { from += 1 }
-            if x + 1 == g.nx { from -= 1 }
-        }
-        if axis != 1 {
-            if y == 0 { from += g.row }
-            if y + 1 == g.ny { from -= g.row }
-        }
-        if axis != 2 {
-            if z == 0 { from += g.slab }
-            if z + 1 == g.nz { from -= g.slab }
-        }
-        if from != i { field[i] = field[from] }
-    }
-}
-
-/// Faces buried in the letter have no pressure of their own, but blood beside them feels them. They get the
-/// same change as the open faces around them, or gravity would pull blood down along the letter forever.
-@overflow(wrap)
-fn carry(mut field: [f32], old: [f32], area: [f32], g: Grid) {
-    for i in 0..g.len {
-        if area[i] > 0.0 && area[i] <= 0.01 {
-            let sum: f32 = 0.0
-            let n: f32 = 0.0
-            for side in 0..6 {
-                let step = if side < 2 { 1 } else if side < 4 { g.row } else { g.slab }
-                let to = if side % 2 == 0 { i + step } else { i - step }
-                if area[to] > 0.01 {
-                    sum += field[to] - old[to]
-                    n += 1.0
-                }
-            }
-            if n > 0.0 { field[i] = old[i] + sum / n }
-        }
-    }
-}
-
-/// Averages what `splat` collected and stops the flow through every closed face.
-@overflow(wrap)
-fn settle(mut field: [f32], weight: [f32], mut old: [f32], area: [f32], g: Grid) {
-    for i in 0..g.len {
-        let w = weight[i]
-        let v = if w > 0.0 { field[i] / w } else { 0.0 }
-        old[i] = v
-        field[i] = if area[i] > 0.0 { v } else { 0.0 }
-    }
-}
-
-/// Moves the particle velocities onto the grid and counts the particles around every cell. `weight` ends up
-/// with how full every cell looks, from 0 to 1.
-@export("bath_to_grid") @overflow(wrap)
-pub fn to_grid(pos: [f32], vel: [f32], open: [f32], au: [f32], av: [f32], aw: [f32], mut u: [f32], mut v: [f32], mut w: [f32], mut u0: [f32], mut v0: [f32], mut w0: [f32], mut weight: [f32], mut density: [f32], nx: u32, ny: u32, nz: u32) {
-    let g = grid(nx, ny, nz)
-    splat(pos, vel, 0, 0.0, 0.5, 0.5, g, mut u, mut weight)
-    settle(mut u, weight, mut u0, au, g)
-    splat(pos, vel, 1, 0.5, 0.0, 0.5, g, mut v, mut weight)
-    settle(mut v, weight, mut v0, av, g)
-    splat(pos, vel, 2, 0.5, 0.5, 0.0, g, mut w, mut weight)
-    settle(mut w, weight, mut w0, aw, g)
-    slip(mut u0, 0, g)
-    slip(mut v0, 1, g)
-    slip(mut w0, 2, g)
-
-    // Close to a wall everything counts for the cell inside, or blood would pile up there unnoticed.
-    for i in 0..g.len { density[i] = 0.0 }
-    let hx = g.nx.to_f32() - 2.001
-    let hy = g.ny.to_f32() - 2.001
-    let hz = g.nz.to_f32() - 2.001
-    let n = pos.len() / 3
-    for i in 0..n {
-        let b = i * 3
-        let s = spot(clamp(pos[b] - 0.5, 1.0, hx), clamp(pos[b + 1] - 0.5, 1.0, hy), clamp(pos[b + 2] - 0.5, 1.0, hz), g)
-        let x0 = 1.0 - s.x
-        let y0 = 1.0 - s.y
-        let z0 = 1.0 - s.z
-        let at = s.at
-        density[at] += x0 * y0 * z0
-        density[at + 1] += s.x * y0 * z0
-        density[at + g.row] += x0 * s.y * z0
-        density[at + g.row + 1] += s.x * s.y * z0
-        density[at + g.slab] += x0 * y0 * s.z
-        density[at + g.slab + 1] += s.x * y0 * s.z
-        density[at + g.slab + g.row] += x0 * s.y * s.z
-        density[at + g.slab + g.row + 1] += s.x * s.y * s.z
-    }
-    for i in 0..g.len {
-        weight[i] = if solid(open[i]) { WET } else { std.f32.min(density[i] / (REST * open[i]), 1.0) }
-    }
-}
+@inline(always)
+fn passes(area: simd<f32, 4>) -> simd<f32, 4> { pick(area > wide(0.01), area, wide(0.0)) }
 
 /// Makes the flow keep its volume. Where particles crowd, `stiffness` lets some flow out again,
-/// and `moved` is what the ball pushes away.
-/// The top of the shaft is left out, blood comes in there. `cells` is scratch: it ends up holding the cells
-/// with blood in them. Returns how many there are.
+/// and `moved` is what the ball pushes away. The top of the shaft is left out, blood comes in there.
+/// `push` is the pressure. It stays from step to step, because the last one is a good first guess for the next.
+/// `list` and `blocks` are scratch: the blocks with blood in them. Returns how many there are.
 @export("bath_pressure") @overflow(wrap)
-pub fn pressure(pos: [f32], open: [f32], au: [f32], av: [f32], aw: [f32], moved: [f32], density: [f32], u0: [f32], v0: [f32], w0: [f32], mut u: [f32], mut v: [f32], mut w: [f32], mut cells: [u32], nx: u32, ny: u32, nz: u32, rounds: u32, stiffness: f32) -> u32 {
+pub fn pressure(open: [f32], au: [f32], av: [f32], aw: [f32], moved: [f32], density: [f32], flow: [f32], blood: [f32], mut u: [f32], mut v: [f32], mut w: [f32], mut push: [f32], mut list: [u32], mut blocks: [f32], nx: u32, ny: u32, nz: u32, rounds: u32, stiffness: f32) -> u32 {
     let g = grid(nx, ny, nz)
-    for i in 0..g.len { cells[i] = 0u32 }
-    let n = pos.len() / 3
-    for i in 0..n {
-        let b = i * 3
-        cells[spot(pos[b], pos[b + 1], pos[b + 2], g).at] = 1u32
-    }
+    let h = halves(g)
     let count: u64 = 0
-    for i in 0..g.len {
-        if cells[i] != 0u32 && !solid(open[i]) && i / g.row % g.ny + 3 < g.ny {
-            cells[count] = i.to_u32()
-            count += 1
+    let red: u64 = 0
+    for colour in 0..2 {
+        for k in 0..g.nz {
+            for j in 0..g.ny {
+                let odd = (colour + j + k) % 2
+                let row = colour * h.len + k * h.slab + j * h.row
+                for b in 0..h.row / 4 {
+                    let at = row + b * 4
+                    let on = load(blood, at) > wide(0.0)
+                    if j + 3 >= g.ny || !on.any() {
+                        put(mut push, at, wide(0.0))
+                        continue
+                    }
+                    let cell = b * 8 + odd + j * g.row + k * g.slab
+                    let part = prepare(open, au, av, aw, moved, density, flow, mut blocks[count * BLOCK..(count + 1) * BLOCK], cell, on, stiffness, g)
+                    put(mut push, at, pick(part, load(push, at), wide(0.0)))
+                    if part.any() {
+                        list[count * 3] = at.to_u32()
+                        // The cells to the left, in the other colour. Those to the right are one further.
+                        list[count * 3 + 1] = (at + h.len - colour * 2 * h.len + odd - 1).to_u32()
+                        list[count * 3 + 2] = cell.to_u32()
+                        count += 1
+                    }
+                }
+            }
         }
+        if colour == 0 { red = count }
     }
 
     for _round in 0..rounds {
-        for c in 0..count {
-            let at = cells[c].to_u64()
-            let left = au[at]
-            let right = au[at + 1]
-            let below = av[at]
-            let above = av[at + g.row]
-            let back = aw[at]
-            let front = aw[at + g.slab]
-            let ways = left + right + below + above + back + front
-            if ways > 0.05 {
-                // Without a limit, blood that got squeezed would burst apart, meet again and never come to rest.
-                let crowd = clamp(density[at] / REST - open[at], 0.0, 0.5) * open[at]
-                let flow = u[at + 1] * right - u[at] * left + v[at + g.row] * above - v[at] * below + w[at + g.slab] * front - w[at] * back + moved[at] - crowd * stiffness
-                let push = flow / ways * RELAX
-                if left > 0.01 { u[at] += push }
-                if right > 0.01 { u[at + 1] -= push }
-                if below > 0.01 { v[at] += push }
-                if above > 0.01 { v[at + g.row] -= push }
-                if back > 0.01 { w[at] += push }
-                if front > 0.01 { w[at + g.slab] -= push }
-            }
+        relax(mut push, list, blocks, 0, red, h)
+        relax(mut push, list, blocks, red, count, h)
+    }
+
+    for c in 0..count {
+        let at = list[c * 3].to_u64()
+        let cell = list[c * 3 + 2].to_u64()
+        let block = blocks[c * BLOCK..(c + 1) * BLOCK]
+        for lane in 0..4 {
+            let p = push[at + lane]
+            let i = (cell + lane * 2) * 2
+            if block[lane] > 0.0 { u[i] += p }
+            if block[lane + 4] > 0.0 { u[i + 2] -= p }
+            if block[lane + 8] > 0.0 { v[i] += p }
+            if block[lane + 12] > 0.0 { v[i + g.row * 2] -= p }
+            if block[lane + 16] > 0.0 { w[i] += p }
+            if block[lane + 20] > 0.0 { w[i + g.slab * 2] -= p }
         }
     }
-    carry(mut u, u0, au, g)
-    carry(mut v, v0, av, g)
-    carry(mut w, w0, aw, g)
+    carry(mut u, au, g)
+    carry(mut v, av, g)
+    carry(mut w, aw, g)
     slip(mut u, 0, g)
     slip(mut v, 1, g)
     slip(mut w, 2, g)
     count.to_u32()
 }
 
-/// Gives the particles their new velocity: mostly the change on the grid, a little of the grid itself. The
-/// slower blood is, the more it takes of the grid, that makes it thick and lets a pool settle.
-/// Then blood holds together: `pull` draws it towards fuller cells while it flows, but only sideways to its
-/// motion, so a falling stream gets thin instead of breaking up into drops. `around` gets how full the tank
-/// is around every particle, from 0 to 1.
-@export("bath_to_particles") @overflow(wrap)
-pub fn to_particles(pos: [f32], mut vel: [f32], u: [f32], v: [f32], w: [f32], u0: [f32], v0: [f32], w0: [f32], full: [f32], mut around: [f32], nx: u32, ny: u32, nz: u32, flip: f32, pull: f32) {
-    let g = grid(nx, ny, nz)
-    let n = pos.len() / 3
-    for i in 0..n {
-        let b = i * 3
-        let x = pos[b]
-        let y = pos[b + 1]
-        let z = pos[b + 2]
-        let su = spot(x, y - 0.5, z - 0.5, g)
-        let sv = spot(x - 0.5, y, z - 0.5, g)
-        let sw = spot(x - 0.5, y - 0.5, z, g)
-        let fast = std.f32.min((vel[b] * vel[b] + vel[b + 1] * vel[b + 1] + vel[b + 2] * vel[b + 2]) / 150.0, 1.0)
-        let own = flip * (0.92 + 0.08 * fast)
-        let vx = sample(u, su, g) + (vel[b] - sample(u0, su, g)) * own
-        let vy = sample(v, sv, g) + (vel[b + 1] - sample(v0, sv, g)) * own
-        let vz = sample(w, sw, g) + (vel[b + 2] - sample(w0, sw, g)) * own
-
-        let s = spot(x - 0.5, y - 0.5, z - 0.5, g)
-        around[i] = sample(full, s, g)
-        let gx = slope(full, s, 1, g.row, g.slab, s.y, s.z)
-        let gy = slope(full, s, g.row, 1, g.slab, s.x, s.z)
-        let gz = slope(full, s, g.slab, 1, g.row, s.x, s.y)
-        let along = (gx * vx + gy * vy + gz * vz) / (vx * vx + vy * vy + vz * vz + 1.0)
-        let hold = pull * fast
-        vel[b] = vx + (gx - vx * along) * hold
-        vel[b + 1] = vy + (gy - vy * along) * hold
-        vel[b + 2] = vz + (gz - vz * along) * hold
+/// One pass over the blocks of one colour. The pressure of every cell becomes what stops the flow out of it.
+@overflow(wrap)
+fn relax(mut push: [f32], list: [u32], blocks: [f32], from: u64, to: u64, h: Halves) {
+    let keep = wide(1.0 - RELAX)
+    for c in from..to {
+        let at = list[c * 3].to_u64()
+        let left = list[c * 3 + 1].to_u64()
+        let other = if at < h.len { at + h.len } else { at - h.len }
+        let block = blocks[c * BLOCK..(c + 1) * BLOCK]
+        let sum = load(push, at) * keep + load(block, 24)
+            + load(push, left) * load(block, 0) + load(push, left + 1) * load(block, 4)
+            + load(push, other - h.row) * load(block, 8) + load(push, other + h.row) * load(block, 12)
+            + load(push, other - h.slab) * load(block, 16) + load(push, other + h.slab) * load(block, 20)
+        put(mut push, at, sum)
     }
 }
 
-/// How fast a field rises along one axis. `step` is the stride of that axis, a and b are the other two.
+/// Faces buried in the letter have no pressure of their own, but blood beside them feels them. They get the
+/// same change as the open faces around them, or gravity would pull blood down along the letter forever.
+@overflow(wrap)
+fn carry(mut field: [f32], area: [f32], g: Grid) {
+    let i: u64 = 0
+    while i + 4 <= area.len() {
+        let here = load(area, i)
+        if ((here > wide(0.0)) & (here <= wide(0.01))).any() {
+            for face in i..i + 4 {
+                if area[face] > 0.0 && area[face] <= 0.01 { carry_one(mut field, area, face, g) }
+            }
+        }
+        i += 4
+    }
+}
+
+@overflow(wrap)
+fn carry_one(mut field: [f32], area: [f32], face: u64, g: Grid) {
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for side in 0..6 {
+        let step = if side < 2 { 1 } else if side < 4 { g.row } else { g.slab }
+        let to = if side % 2 == 0 { face + step } else { face - step }
+        if area[to] > 0.01 {
+            sum += field[to * 2] - field[to * 2 + 1]
+            n += 1.0
+        }
+    }
+    if n > 0.0 { field[face * 2] = field[face * 2 + 1] + sum / n }
+}
+
+/// Lets blood slide along the walls: the layer inside them copies the flow right next to it, along the wall.
+@overflow(wrap)
+fn slip(mut field: [f32], axis: u64, g: Grid) {
+    if axis != 0 {
+        for i in 0..g.ny * g.nz {
+            let start = i * g.row
+            copy(mut field, start, start + 1)
+            copy(mut field, start + g.nx - 1, start + g.nx - 2)
+        }
+    }
+    if axis != 1 {
+        for k in 0..g.nz {
+            let start = k * g.slab
+            let end = start + g.slab - g.row
+            for i in 0..g.nx {
+                copy(mut field, start + i, start + g.row + i)
+                copy(mut field, end + i, end - g.row + i)
+            }
+        }
+    }
+    if axis != 2 {
+        let end = g.len - g.slab
+        for i in 0..g.slab {
+            copy(mut field, i, g.slab + i)
+            copy(mut field, end + i, end - g.slab + i)
+        }
+    }
+}
+
 @inline(always) @overflow(wrap)
-fn slope(field: [f32], s: Spot, step: u64, a: u64, b: u64, wa: f32, wb: f32) -> f32 {
-    let c = s.at
-    let low = (field[c + step] - field[c]) * (1.0 - wa) + (field[c + a + step] - field[c + a]) * wa
-    let high = (field[c + b + step] - field[c + b]) * (1.0 - wa) + (field[c + a + b + step] - field[c + a + b]) * wa
-    low * (1.0 - wb) + high * wb
+fn copy(mut field: [f32], to: u64, from: u64) {
+    field[to * 2] = field[from * 2]
+    field[to * 2 + 1] = field[from * 2 + 1]
+}
+
+// ---- back to the particles ----
+
+/// The flow at four particles: the new one, and what they keep of their own velocity beyond the old one.
+@inline(always)
+fn gather(field: [f32], at: simd<f32, 4>, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, own: simd<f32, 4>, keep: simd<f32, 4>, g: Grid) -> simd<f32, 4> {
+    let a = between(field, index(at, 0), lane(y, 0), lane(z, 0), g)
+    let b = between(field, index(at, 1), lane(y, 1), lane(z, 1), g)
+    let c = between(field, index(at, 2), lane(y, 2), lane(z, 2), g)
+    let d = between(field, index(at, 3), lane(y, 3), lane(z, 3), g)
+    let ab = blend(zip_low(a, b), zip_high(a, b), heads(x, x))
+    let cd = blend(zip_low(c, d), zip_high(c, d), tails(x, x))
+    heads(ab, cd) + (own - tails(ab, cd)) * keep
+}
+
+/// The flow between four pairs of faces: the new and the old one on the left, then on the right.
+@inline(always) @overflow(wrap)
+fn between(field: [f32], at: u64, y: f32, z: f32, g: Grid) -> simd<f32, 4> {
+    let near = field[at * 2..(at + g.slab + g.row) * 2 + 4]
+    let up = wide(y)
+    let low = blend(load(near, 0), load(near, g.row * 2), up)
+    let high = blend(load(near, g.slab * 2), load(near, (g.slab + g.row) * 2), up)
+    blend(low, high, wide(z))
+}
+
+/// Gives the particles their new velocity: mostly the change on the grid, a little of the grid itself. The
+/// slower blood is, the more it takes of the grid, that makes it thick and lets a pool settle.
+/// Then blood holds together: `pull` draws it towards fuller cells while it flows, but only sideways to its
+/// motion, so a falling stream gets thin instead of breaking up into drops.
+@export("bath_to_particles") @overflow(wrap)
+pub fn to_particles(mut parts: [f32], u: [f32], v: [f32], w: [f32], full: [f32], nx: u32, ny: u32, nz: u32, flip: f32, pull: f32) {
+    let g = grid(nx, ny, nz)
+    let one = wide(1.0)
+    let at: u64 = 0
+    while at + FOUR <= parts.len() {
+        let old = take(parts[at..at + FOUR])
+        let p = places(old, g)
+        let fast = std.simd.f32x4.min((old.vx * old.vx + old.vy * old.vy + old.vz * old.vz) * wide(1.0 / 150.0), one)
+        let keep = wide(flip * 0.92) + wide(flip * 0.08) * fast
+        let vx = gather(u, p.u, p.x, p.hy, p.hz, old.vx, keep, g)
+        let vy = gather(v, p.v, p.hx, p.y, p.hz, old.vy, keep, g)
+        let vz = gather(w, p.w, p.hx, p.hy, p.z, old.vz, keep, g)
+
+        // How full it is around them, and which way it gets fuller.
+        let near_ab = two_squares(full, index(p.mid, 0), index(p.mid, 1), g.row)
+        let near_cd = two_squares(full, index(p.mid, 2), index(p.mid, 3), g.row)
+        let far_ab = two_squares(full, index(p.mid, 0) + g.slab, index(p.mid, 1) + g.slab, g.row)
+        let far_cd = two_squares(full, index(p.mid, 2) + g.slab, index(p.mid, 3) + g.slab, g.row)
+        let near = slope(near_ab.low, near_ab.high, near_cd.low, near_cd.high, p.hx, p.hy)
+        let far = slope(far_ab.low, far_ab.high, far_cd.low, far_cd.high, p.hx, p.hy)
+        let gx = blend(near.x, far.x, p.hz)
+        let gy = blend(near.y, far.y, p.hz)
+        let gz = far.value - near.value
+        put(mut parts[at..at + FOUR], 12, near.value + gz * p.hz)
+
+        let along = (gx * vx + gy * vy + gz * vz) / (vx * vx + vy * vy + vz * vz + one)
+        let hold = wide(pull) * fast
+        put_speeds(mut parts[at..at + FOUR], vx + (gx - vx * along) * hold, vy + (gy - vy * along) * hold, vz + (gz - vz * along) * hold)
+        at += FOUR
+    }
 }
 
 /// Names every export, which keeps them all in the module. The host never calls it.
 @export("bath_root")
 pub fn root(flag: u32) -> u32 {
     if flag != 0u32 { return 0u32 }
-    let pos: [f32; 1] = [0.0]
-    let vel: [f32; 1] = [0.0]
+    let parts: [f32; 1] = [0.0]
+    let blocks: [f32; 1] = [0.0]
     let shape: [f32; 1] = [0.0]
+    let open: [f32; 1] = [0.0]
     let au: [f32; 1] = [0.0]
     let av: [f32; 1] = [0.0]
     let aw: [f32; 1] = [0.0]
-    let open: [f32; 1] = [0.0]
     let u: [f32; 1] = [0.0]
     let v: [f32; 1] = [0.0]
     let w: [f32; 1] = [0.0]
-    let u0: [f32; 1] = [0.0]
-    let v0: [f32; 1] = [0.0]
-    let w0: [f32; 1] = [0.0]
-    let weight: [f32; 1] = [0.0]
-    let density: [f32; 1] = [0.0]
-    let cells: [u32; 1] = [0u32]
-    letter(pos, cells, mut shape, 0u32, 0u32, 1.0, 1.0)
+    let full: [f32; 1] = [0.0]
+    let more: [f32; 1] = [0.0]
+    let list: [u32; 1] = [0u32]
+    let flow: [f32; 1] = [0.0]
+    let blood: [f32; 1] = [0.0]
+    letter(parts, list, mut shape, 0u32, 0u32, 1.0, 1.0)
     openings(shape, 0.0, mut open, mut au, mut av, mut aw, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0)
-    pour(mut pos, mut vel, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
-    move_particles(mut pos, mut vel, density, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-    to_grid(pos, vel, open, au, av, aw, mut u, mut v, mut w, mut u0, mut v0, mut w0, mut weight, mut density, 0u32, 0u32, 0u32)
-    to_particles(pos, mut vel, u, v, w, u0, v0, w0, weight, mut density, 0u32, 0u32, 0u32, 0.0, 0.0)
-    ball(mut pos, mut vel, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    stir(pos, mut vel, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
-    block(open, au, av, aw, mut u, mut v, mut w, mut u0, mut v0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    pressure(pos, open, au, av, aw, weight, density, u0, v0, w0, mut u, mut v, mut w, mut cells, 0u32, 0u32, 0u32, 0u32, 0.0)
+    pour(mut parts, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
+    move_particles(mut parts, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    to_grid(parts, open, au, av, aw, mut u, mut v, mut w, mut full, mut more, mut flow, mut blood, 0u32, 0u32, 0u32)
+    to_particles(mut parts, u, v, w, full, 0u32, 0u32, 0u32, 0.0, 0.0)
+    ball(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    stir(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+    block(open, au, av, aw, mut u, mut v, mut w, mut full, mut more, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    sort(parts, mut blocks, mut list, 0u32, 0u32, 0u32)
+    pressure(open, au, av, aw, shape, more, flow, blood, mut u, mut v, mut w, mut full, mut list, mut blocks, 0u32, 0u32, 0u32, 0u32, 0.0)
 }

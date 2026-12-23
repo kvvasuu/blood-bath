@@ -9,15 +9,20 @@ const STEPS = 8;
 const BLUR = array(.2957, .2247, .0987, .025, .0037);
 const SOFT = array(.3633, .2402, .0695, .0088);
 
-@group(1) @binding(2) var<storage, read> positions: array<f32>;
-@group(1) @binding(3) var<storage, read> velocities: array<f32>;
+// Four particles, as in sim/bath.blood: where they are, how full the tank is around them, how fast they move, and a
+// number from 0 to 1 that each of them keeps.
+struct Four { x: vec4f, y: vec4f, z: vec4f, around: vec4f, vx: vec4f, vy: vec4f, vz: vec4f, own: vec4f }
+@group(1) @binding(2) var<storage, read> particles: array<Four>;
 @group(1) @binding(4) var<storage, read_write> splats: array<atomic<u32>>;
+@group(1) @binding(4) var<storage, read_write> counted: array<u32>;     // the same, once all are in
 @group(1) @binding(5) var<storage, read_write> workA: array<f32>;
 @group(1) @binding(6) var<storage, read_write> workB: array<f32>;
 @group(1) @binding(7) var<storage, read_write> stains: array<f32>;
 @group(1) @binding(8) var fieldOut: texture_storage_3d<rgba16float, write>;
 @group(1) @binding(9) var<storage, read_write> fine: array<f32>;
-@group(1) @binding(10) var<storage, read> around: array<f32>;
+
+fn placeOf(i: u32) -> vec3f { return vec3f(particles[i / 4].x[i % 4], particles[i / 4].y[i % 4], particles[i / 4].z[i % 4]); }
+fn speedOf(i: u32) -> vec3f { return vec3f(particles[i / 4].vx[i % 4], particles[i / 4].vy[i % 4], particles[i / 4].vz[i % 4]); }
 
 // From the simulation's grid to metres, moved on to the moment of this frame.
 fn world(p: vec3f, v: vec3f) -> vec3f {
@@ -33,16 +38,17 @@ fn index(at: vec3i, size: vec3i) -> i32 {
 
 @compute @workgroup_size(64) fn splat(@builtin(global_invocation_id) id: vec3u) {
   if (f32(id.x) >= scene.count) { return; }
-  let i = id.x * 3;
-  let p = vec3f(positions[i], positions[i + 1], positions[i + 2]);
-  let v = vec3f(velocities[i], velocities[i + 1], velocities[i + 2]);
+  let p = placeOf(id.x);
+  let v = speedOf(id.x);
+  let around = particles[id.x / 4].around[id.x % 4];
+  let spin = particles[id.x / 4].own[id.x % 4] * 6.2832;
   let size = vec3i(textureDimensions(fieldOut));
   // Blood clings to the letter: close to it, it lies down on the surface and spreads out there.
   let here = world(p, v);
   var near = letterAt(here);
   var film = smoothstep(1.04, .4, near.w / scene.cell.x);
   // Single drops do the same on the walls, instead of rolling down as beads.
-  let thin = smoothstep(.6, .2, around[id.x]);
+  let thin = smoothstep(.6, .2, around);
   let side = scene.tank.x * .5 - abs(here.x);
   let back = here.z + scene.tank.z * .5;
   if (min(side, back) < near.w) {
@@ -58,9 +64,9 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   // Fast blood is drawn out into strands: every particle covers the way of the last few milliseconds.
   // Where there is little of it, it counts for more, or it would drop below LEVEL and vanish in mid air.
   let long = length(v * scene.cell) * STREAK / (scene.cell.x / 4.);
-  let weight = mix(1., 2.6 * max(1., long / 3.4), smoothstep(.4, .12, around[id.x]));
+  let weight = mix(1., 2.6 * max(1., long / 3.4), smoothstep(.4, .12, around));
   for (var s = 0; s < STEPS; s++) {
-    let turn = spiral(s, STEPS, f32(id.x)) * spread;
+    let turn = spiral(s, STEPS, spin) * spread;
     let back = f32(s) / f32(STEPS - 1);
     let share = weight * (1.4 - .8 * back) / f32(STEPS);      // drops get a tail
     let q = world(p - v * back * STREAK, v) - near.xyz * max(near.w, 0.) * film + across * turn.x + along * turn.y;
@@ -79,7 +85,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let at = vec3i(id);
   if (any(at >= size)) { return; }
   var sum = 0.;
-  for (var i = -4; i <= 4; i++) { sum += f32(atomicLoad(&splats[index(at + vec3i(i, 0, 0), size)])) * BLUR[abs(i)]; }
+  for (var i = -4; i <= 4; i++) { sum += f32(counted[index(at + vec3i(i, 0, 0), size)]) * BLUR[abs(i)]; }
   workA[index(at, size)] = sum / 4096. / REST;
 }
 @compute @workgroup_size(8, 8, 4) fn blurY(@builtin(global_invocation_id) id: vec3u) {
@@ -142,26 +148,38 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   textureStore(fieldOut, at, vec4f(level, stain, 0, 1));
 }
 
-// The same particles seen from the light.
-struct Drop {
-  @builtin(position) clip: vec4f,
-  @location(0) at: vec2f,
-}
-@vertex fn dropVertex(@builtin(vertex_index) i: u32, @location(0) p: vec3f, @location(1) v: vec3f) -> Drop {
-  let q = world(p, v);
+// The same particles seen from the light. They are hexagons: a round shape would need a fragment shader to cut it.
+@vertex fn dropVertex(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> @builtin(position) vec4f {
+  let q = world(placeOf(n), speedOf(n));
+  let turn = array(0., 1., 5., 2., 4., 3.)[i] * 1.0472;
   // The film on the letter has no thickness that could throw a shadow.
-  let at = (vec2f(f32(i & 1), f32(i >> 1)) * 2. - 1.) * step(.07, toLetter(q));
+  let at = vec2f(cos(turn), sin(turn)) * 1.1 * step(.07, toLetter(q));
   let clip = scene.sunProj * vec4f(q, 1);
-  return Drop(vec4f(clip.xy + at * scene.radius / 1.7, clip.z + .008, 1), at);
-}
-@fragment fn dropFragment(v: Drop) {
-  if (dot(v.at, v.at) > 1.) { discard; }
+  return vec4f(clip.xy + at * scene.radius / 1.7, clip.z + .008, 1);
 }
 
 // ---- surface ----
 
 // On a logarithmic scale: LEVEL is still the surface, blood at rest has 1.3 times as much.
 fn density(p: vec3f) -> f32 { return fieldAt(p).x; }
+
+// The same with cubic curves between the voxels. Straight lines are faster, but they give small drops corners.
+fn rounded(p: vec3f) -> f32 {
+  let size = vec3f(textureDimensions(field));
+  let at = (p / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5)) * size - .5;
+  let f = fract(at);
+  let middle = 2. / 3. - f * f * (2. - f) * .5;
+  let low = (1. - f) * (1. - f) * (1. - f) / 6. + middle;       // weight of the two voxels before p, in every direction
+  let before = (at - f - .5 + middle / low) / size;
+  let after = (at - f + 1.5 + f * f * f / 6. / (1. - low)) / size;
+  var sum = 0.;
+  for (var i = 0; i < 8; i++) {
+    let side = vec3<bool>((i & 1) != 0, (i & 2) != 0, (i & 4) != 0);
+    let weight = select(low, 1. - low, side);
+    sum += weight.x * weight.y * weight.z * textureSampleLevel(field, fieldSampler, select(before, after, side), 0).x;
+  }
+  return sum;
+}
 
 fn slope(p: vec3f, e: f32) -> vec3f {
   return vec3f(
@@ -231,65 +249,113 @@ struct Screen {
   return Screen(vec4f(at, 0, 1), at);
 }
 
+// The way of the view from the glass until it leaves the cell. It may go on up the shaft, through an opening that is
+// `wider` than the hatch.
+struct Sight {
+  start: vec3f,
+  ray: vec3f,
+  far: f32,
+  roof: f32,        // where it passes the ceiling
+}
+fn sight(at: vec2f, wider: f32) -> Sight {
+  let half = scene.tank * .5;
+  let start = vec3f(at * half.xy + vec2f(0, half.y), half.z);
+  let ray = normalize(start - scene.eye);
+  let wall = (sign(ray) * half - (start - vec3f(0, half.y, 0))) / ray;
+  var far = min(wall.x, min(wall.y, wall.z));
+  let roof = select(99., wall.y, ray.y > 0.);
+  let h = (start + ray * roof).xz - scene.hatch;
+  if (far == roof && all(abs(h) < HATCH + wider)) {
+    let side = (sign(ray.xz) * (HATCH + wider) - h) / ray.xz;
+    far = roof + min(side.x, side.y);
+  }
+  return Sight(start, ray, far, roof);
+}
+
+// Most of the cell is empty. One ray for every 8 by 8 pixels finds out how far it gets without coming near blood, and
+// the rays of the pixels start there. A field that ends softly makes that safe: it is wider than the gaps between them.
+const BLOCK = 8.;
+const NOWHERE = 99.;
+@group(1) @binding(0) var reachOut: texture_storage_2d<r32float, write>;
+@group(3) @binding(9) var reached: texture_2d<f32>;
+
+@compute @workgroup_size(8, 8) fn reach(@builtin(global_invocation_id) id: vec3u) {
+  let at = (vec2f(id.xy) + .5) * BLOCK / scene.pixels * 2. * vec2f(scene.tank.y / scene.tank.x, 1);
+  let v = sight(vec2f(at.x - 1., 1. - at.y), .05);
+  let step = scene.cell.x / 2.;
+  var t = 0.;
+  for (var i = 0; i < 120 && t < v.far && density(v.start + v.ray * t) < .002; i++) { t += step; }
+  textureStore(reachOut, id.xy, vec4f(select(max(t - step, 0.), NOWHERE, t >= v.far)));
+}
+fn reachAt(pixel: vec2f) -> f32 {
+  let at = vec2i(floor(pixel / BLOCK - .5));
+  let last = vec2i(textureDimensions(reached)) - 1;
+  var t = NOWHERE;
+  for (var i = 0; i < 4; i++) { t = min(t, textureLoad(reached, clamp(at + vec2i(i & 1, i >> 1), vec2i(0), last), 0).x); }
+  return t;
+}
+
 struct Lit {
   @location(0) color: vec4f,
   @builtin(frag_depth) depth: f32,
 }
 @fragment fn bloodFragment(v: Screen) -> Lit {
-  // Follow the view from the glass until it leaves the cell. It may go on up the shaft.
+  var t = reachAt(v.clip.xy);
+  if (t == NOWHERE) { discard; }
   let half = scene.tank * .5;
-  let start = vec3f(v.at * half.xy + vec2f(0, half.y), half.z);
-  let ray = normalize(start - scene.eye);
-  let wall = (sign(ray) * half - (start - vec3f(0, half.y, 0))) / ray;
-  var far = min(wall.x, min(wall.y, wall.z));
-  let roof = select(99., wall.y, ray.y > 0.);
-  let gate = start + ray * roof;
-  let h = gate.xz - scene.hatch;
-  if (far == roof && all(abs(h) < HATCH)) {
-    let side = (sign(ray.xz) * HATCH - h) / ray.xz;
-    far = roof + min(side.x, side.y);
-  }
+  let way = sight(v.at, 0.);
+  let start = way.start;
+  let ray = way.ray;
+  let far = way.far;
+  let roof = way.roof;
 
   let voxel = scene.cell.x / 4.;
-  var t = 0.;
-  var near = 0.;
-  var here = density(start);
+  var near = t;
+  var here = density(start + ray * t);
   var cover = 1.;
-  let contact = here;
+  let contact = here * f32(t == 0.);
   if (here < LEVEL) {
-    var closest = vec2f(0, here);
-    for (var i = 0; i < 200; i++) {
+    var closest = vec2f(t, here);
+    for (var i = 0; i < 100; i++) {
       near = t;
-      t = min(t + voxel * select(.75, 2., here < .002), far);
+      t = min(t + voxel * 1.5, far);
       let at = start + ray * t;
       here = density(at);
       if (here > closest.y) { closest = vec2f(t, here); }
       if (here >= LEVEL || t >= far || (abs(at.z) < LETTER_DEPTH && toLetter(at) < -voxel)) { break; }
     }
     if (closest.y < LEVEL * .8) { discard; }
-    if (here < LEVEL) {
-      // It just missed. Within a pixel of the surface it still counts for a part, that keeps edges smooth.
-      var reach = voxel * .4;
-      for (var i = 0; i < 4; i++) {
-        let a = density(start + ray * (closest.x - reach));
-        let b = density(start + ray * (closest.x + reach));
-        if (a > closest.y) { closest = vec2f(closest.x - reach, a); }
-        if (b > closest.y) { closest = vec2f(closest.x + reach, b); }
-        reach *= .5;
+    let missed = here < LEVEL;
+    if (missed) {
+      var beside = voxel * .75;
+      for (var i = 0; i < 5; i++) {
+        let a = density(start + ray * (closest.x - beside));
+        let b = density(start + ray * (closest.x + beside));
+        if (a > closest.y) { closest = vec2f(closest.x - beside, a); }
+        if (b > closest.y) { closest = vec2f(closest.x + beside, b); }
+        beside *= .5;
       }
-      near = closest.x;
       t = closest.x;
-      let pixel = scene.tank.y / scene.pixels * (scene.eye.z - (start + ray * t).z) / (scene.eye.z - half.z);
-      let steep = length(slope(start + ray * t, voxel * .5)) / voxel;
-      cover = 1. - max(LEVEL - closest.y, 0.) / (steep * pixel + 1e-5);
-      if (cover <= .02) { discard; }
+    } else {
+      for (var i = 0; i < 4; i++) {
+        let middle = (near + t) * .5;
+        if (density(start + ray * middle) < LEVEL) { near = middle; } else { t = middle; }
+      }
     }
-    for (var i = 0; i < 6; i++) {
-      let middle = (near + t) * .5;
-      if (density(start + ray * middle) < LEVEL) { near = middle; } else { t = middle; }
+    // The last bit of the way on the round surface.
+    here = rounded(start + ray * t);
+    if (!missed) {
+      let rise = (density(start + ray * (t + voxel * .5)) - density(start + ray * (t - voxel * .5))) / voxel;
+      t += clamp((LEVEL - here) / max(rise, .01), -voxel, voxel);
+      here = rounded(start + ray * (t + voxel * .5));
     }
+    // A view that just misses it still counts for a part within a pixel of the surface, that keeps edges smooth.
+    let pixel = scene.tank.y / scene.pixels * (scene.eye.z - (start + ray * t).z) / (scene.eye.z - half.z);
+    let steep = length(slope(start + ray * t, voxel * .5)) / voxel;
+    cover = 1. - max(LEVEL - here, 0.) / (steep * pixel + 1e-5);
+    if (cover <= .02) { discard; }
   }
-  if (t > roof) { cover *= 1. - barred(gate, ray, t - roof); }
+  if (t > roof) { cover *= 1. - barred(start + ray * roof, ray, t - roof); }
   if (cover <= .02) { discard; }
   let p = start + ray * t;
 
