@@ -378,7 +378,7 @@ struct Lit {
   // Thin blood is bright red, deep blood nearly black, and strong light shines through the edges.
   let deep = depthAlong(p, normalize(ray - n));
   let albedo = mix(vec3f(.04, .0005, .0003), vec3f(.06, .0008, .0004), exp(-deep * 15.));
-  var color = shade(p, Surface(albedo, n, 0., 1., 1., .045), v.clip.xy);
+  var color = shade(p, Surface(albedo, n, 0., 1., 1., .005 + .032 * exp(-deep * 14.)), v.clip.xy);
   var lit = beam(p);
   if (lit > 0.) {
     let q = sunSpace(p + scene.sun * .22);

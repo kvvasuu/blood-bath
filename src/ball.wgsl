@@ -3,7 +3,7 @@
 
 const EMBER = vec3f(1., .6, .27);
 const BALL_POWER = 1.;
-const THICK = vec3f(2.4, 28., 42.);       // how fast blood swallows red, green and blue, per metre
+const THICK = vec3f(3.5, 32., 48.);       // how fast blood swallows red, green and blue, per metre
 
 // How much of the ball is under, from 0 to 1. It pushes the blood away, so look all around it.
 fn sunk() -> f32 {
@@ -157,7 +157,8 @@ fn glow(p: vec3f, ray: vec3f) -> vec3f {
     blood += full * (next - edge);
     edge = next;
   }
-  return (sum / miss * vec3f(.09, .07, .06) * EMBER * BALL_POWER + through * .8) * scene.ball.w;
+  let around = sum / miss * vec3f(.06, .04, .035) * EMBER * BALL_POWER;
+  return (around / (1. + 1.5 * around.r) + through * .8) * scene.ball.w;
 }
 
 fn disk(miss: f32) -> f32 { return smoothstep(scene.size * 1.1, scene.size * .85, miss + .001); }

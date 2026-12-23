@@ -237,10 +237,13 @@ fn dusk(p: vec3f, s: Surface) -> vec3f {
   let sheen = pow(max(dot(reflect(-view, s.normal), normalize(vec3f(scene.hatch.x, scene.tank.y, scene.hatch.y) - p)), 0.), 24.) * scene.lamp * .35;
   let ball = ballAt(p, s.normal);
   let at = normalize(scene.ball.xyz - p);
-  light += ball * (max(dot(s.normal, at), 0.) * .92 + .08 * s.open);
+  // Blood swallows strong light. Right beside the ball it stays dark, so it keeps its shape, and it shines wet.
+  let wet = bloody(s);
+  let soaked = ball / (1. + .25 * wet * ball.r);
+  light += soaked * (max(dot(s.normal, at), 0.) * .92 + .08 * s.open);
   let spark = pow(max(dot(s.normal, normalize(view + at)), 0.), 40.) * 2.;
 
-  return s.albedo * light + LAMP * sheen * s.open * s.sky * s.gloss + ball * (spark * s.gloss + s.glow * vec3f(1., .02, .014));
+  return s.albedo * light + LAMP * sheen * s.open * s.sky * s.gloss + ball * spark * max(s.gloss, .025 * wet) + soaked * s.glow * vec3f(1., .02, .014);
 }
 
 // Film: vignette, tone curve and grain.
