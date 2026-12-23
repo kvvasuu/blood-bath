@@ -25,7 +25,8 @@ if (!adapter) {
   canvas.outerHTML = '<p>This demo needs a browser with WebGPU.</p>'
   throw Error('WebGPU unavailable')
 }
-const device = await adapter.requestDevice()
+const timed = adapter.features.has('timestamp-query')
+const device = await adapter.requestDevice({ requiredFeatures: timed ? ['timestamp-query'] : [] })
 const context = canvas.getContext('webgpu')
 const canvasFormat = navigator.gpu.getPreferredCanvasFormat()
 const format = canvasFormat + '-srgb'
@@ -127,16 +128,15 @@ function createFog([width, height]) {
   const pass = (from, to, wind) => device.createBindGroup({ layout: fogPassLayout, entries: [{ binding: 1, resource: from }, { binding: 2, resource: to }, { binding: 3, resource: wind }] })
   const blow = (from, to) => device.createBindGroup({ layout: windLayout, entries: [{ binding: 1, resource: from }, { binding: 2, resource: to }, ...buffers.map((buffer, i) => ({ binding: 4 + i, resource: { buffer } }))] })
   fog = {
-    size, air, textures, buffers, turn: 0,
+    size, air, textures, buffers, turn: 0, view: sum,
     wind: [blow(c, d), blow(d, c)],
     light: [pass(a, b, c), pass(b, a, c)],
     sum: [pass(b, sum, c), pass(a, sum, c)],
-    read: device.createBindGroup({ layout: fogLayout, entries: [{ binding: 0, resource: sum }, ...[...concrete.views.slice(0, 3), reach.texture.createView(), ...concrete.hatch, concrete.views[3]].map((resource, i) => ({ binding: 6 + i, resource }))] }),
   }
 }
 
-// The bare concrete as the camera sees it.
-let concrete
+// The bare concrete as the camera sees it, and all of it together with the fog.
+let concrete, backdrop
 // How far the view gets before it comes near blood, for every 8 by 8 pixels.
 let reach
 function createConcrete(size) {
@@ -154,6 +154,8 @@ function createConcrete(size) {
   const blocks = size.map(pixels => Math.ceil(pixels / 8))
   const texture = device.createTexture({ size: blocks, format: 'r32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
   reach = { blocks, texture, write: device.createBindGroup({ layout: reachLayout, entries: [{ binding: 0, resource: texture.createView() }] }) }
+  const seen = [fog.view, ...concrete.views.slice(0, 3), texture.createView(), ...concrete.hatch, concrete.views[3]]
+  backdrop = device.createBindGroup({ layout: fogLayout, entries: seen.map((resource, i) => ({ binding: i && 5 + i, resource })) })
 }
 function bakeConcrete(encoder) {
   const pass = encoder.beginRenderPass({ colorAttachments: concrete.views.map(view => ({ view, loadOp: 'clear', storeOp: 'store' })) })
@@ -271,17 +273,81 @@ worker.onmessage = ({ data }) => {
   Object.assign(blood, { count, at, ms: blood.ms + (ms - blood.ms) * .05 })
   scene[54] = count
 }
-// Twice a second. It counts the frames that really came.
-let frames = 0, since = performance.now()
+// Twice a second. It counts the pictures the graphics card has finished, not the ones the page has asked for.
+let finished = 0, since = performance.now()
+const handheld = matchMedia('(pointer: coarse)').matches   // a phone or a tablet
+const hint = handheld ? 'drag to stir, tap for light' : 'move to stir, click for light'
 function report(now) {
-  frames++
   if (now - since < 500) return
-  const text = [`${Math.round(frames / (now - since) * 1000)} fps`]
-  if (blood.count) text.push(`${blood.count.toLocaleString('en')} particles`, `${blood.ms.toFixed(1)} ms a step`, 'Blood → wasm', 'move to stir, click for light')
+  const fps = finished / (now - since) * 1000
+  ease(fps)
+  const text = [`${Math.round(fps)} fps`]
+  if (blood.count) text.push(`${blood.count.toLocaleString('en')} particles`, `Blood ${blood.ms.toFixed(1)} ms a step`)
+  if (clock.ms) text.push(`WebGPU ${clock.ms.toFixed(1)} ms a frame`)
+  if (blood.count) text.push(hint)
   status.textContent = text.join(' · ')
-  frames = 0
+  finished = 0
   since = now
 }
+
+// ---- clock: how long the graphics card works on a frame ----
+
+// It measures one picture at a time, every eighth: the next one may start before this one has ended and would overwrite its times.
+const clock = { ms: 0, busy: !timed, turn: 0, on: false }
+if (timed) {
+  clock.queries = device.createQuerySet({ type: 'timestamp', count: 2 })
+  clock.times = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC })
+  clock.read = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+}
+const stamp = when => clock.on ? { timestampWrites: { querySet: clock.queries, [when + 'OfPassWriteIndex']: when === 'end' ? 1 : 0 } } : {}
+async function readClock() {
+  clock.busy = true
+  await clock.read.mapAsync(GPUMapMode.READ)
+  const [from, to] = new BigUint64Array(clock.read.getMappedRange())
+  clock.read.unmap()
+  const ms = Number(to - from) / 1e6
+  if (ms > 0) clock.ms += (ms - clock.ms) * (clock.ms ? .2 : 1)
+  clock.busy = false
+}
+
+// ---- upscaler: a smaller picture, and FSR 1 fills in the rest. It is only loaded when it is switched on ----
+
+let upscaler, presentPipeline, small, sharp, loading, ratio = 1
+const sharpLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: FRAGMENT, texture: {} }] })
+async function loadUpscaler() {
+  const { UpscalerCore } = await import('@pmndrs/upscaler/core')
+  const core = new UpscalerCore({ device })
+  core.configure({ displayWidth: canvas.width, displayHeight: canvas.height, path: 'spatial' })
+  presentPipeline = await device.createRenderPipelineAsync({
+    layout: layout(sceneLayout, sharpLayout),
+    vertex: { module, entryPoint: 'screenVertex' },
+    fragment: { module, entryPoint: 'presentFragment', targets: [{ format }] },
+  })
+  await core.prepare()
+  upscaler = core
+}
+const choice = document.querySelector('select')
+async function choose() {
+  try {
+    if (choice.value > 1) await (loading ??= loadUpscaler())
+  } catch (e) {
+    console.error('upscaler:', e)
+    choice.value = 1
+  }
+  ratio = +choice.value
+}
+// Less than 45 pictures a second for three seconds, and the next smaller picture is taken. A choice made by hand stays.
+let slow = 0, chosen = false
+function ease(fps) {
+  slow = fps < 45 ? slow + 1 : 0
+  if (slow < 6 || chosen || choice.value > 1.5) return
+  slow = 0
+  choice.selectedIndex++
+  choose()
+}
+choice.addEventListener('change', () => { chosen = true; choose() })
+if (handheld) choice.value = 2   // small pixels and little power
+const ready = choose()
 
 // ---- pointer: it carries a ball that the blood bounces off, a click makes it glow ----
 
@@ -289,10 +355,18 @@ const ball = { target: null, at: [0, 0, 0], speed: [0, 0, 0], size: 0, on: false
 function point(e) {
   ball.target = [(e.clientX / canvas.clientWidth - .5) * scene[40], (.5 - e.clientY / canvas.clientHeight) * scene[41]]
 }
-canvas.addEventListener('pointerdown', point)
+// A lifted finger points nowhere, so on a touch screen the ball stays where it was for as long as it glows.
+let touch = false
+canvas.addEventListener('pointerdown', e => {
+  touch = e.pointerType === 'touch'
+  point(e)
+})
 canvas.addEventListener('pointermove', point)
-canvas.addEventListener('pointerleave', () => { ball.target = null })
-canvas.addEventListener('click', () => { ball.on = !ball.on })
+canvas.addEventListener('pointerleave', () => { if (!touch || !ball.on) ball.target = null })
+canvas.addEventListener('click', e => {
+  ball.on = !ball.on
+  if (touch) ball.on ? point(e) : ball.target = null
+})
 
 const step = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t) }
 function moveBall(dt) {
@@ -329,25 +403,42 @@ function moveBall(dt) {
 // ---- frame ----
 
 const calm = matchMedia('(prefers-reduced-motion: reduce)')
-let color, depth, room, restart, last = 0
+let color, depth, room, restart, drawn, last = 0
 
 function resize() {
   const dpr = Math.min(devicePixelRatio, 2), limit = device.limits.maxTextureDimension2D
   const width = Math.min(limit, Math.max(1, Math.round(canvas.clientWidth * dpr)))
   const height = Math.min(limit, Math.max(1, Math.round(canvas.clientHeight * dpr)))
-  if (color?.width === width && color.height === height) return
-  color?.destroy()
-  depth?.destroy()
+  const same = drawn && canvas.width === width && canvas.height === height
+  if (same && drawn === ratio) return
+  drawn = ratio
   canvas.width = width
   canvas.height = height
-  const target = { size: [width, height], sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }
+  if (!same) build(width / height)
+
+  let size = [width, height]
+  small?.destroy()
+  small = null
+  if (ratio > 1) {
+    upscaler.configure({ displayWidth: width, displayHeight: height, customUpscaleRatio: ratio, path: 'spatial' })
+    size = [upscaler.renderWidth, upscaler.renderHeight]
+    small = device.createTexture({ size, format: canvasFormat, viewFormats: [format], usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING })
+    sharp = device.createBindGroup({ layout: sharpLayout, entries: [{ binding: 0, resource: upscaler.output.createView() }] })
+  }
+  color?.destroy()
+  depth?.destroy()
+  const target = { size, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }
   color = device.createTexture({ ...target, format })
   depth = device.createTexture({ ...target, format: 'depth24plus' })
+  createConcrete(size)
+  scene[55] = size[1]
+  scene[58] = ratio > 1 ? 1 : 0
+}
 
-  const aspect = width / height
+// The cell fits the window, so another shape of window is another cell.
+function build(aspect) {
   const tank = [Math.max(HEIGHT * aspect, MIN_WIDTH), 0, DEPTH]
   tank[1] = tank[0] / aspect
-  createConcrete([width, height])
   createFog(tank)
   const eye = [0, tank[1] / 2, DEPTH / 2 + EYE_DISTANCE]
   const sun = normalize([-.35 / tank[1], 1, .58 / (tank[1] - .8)])   // it reaches the front of the logo down to 80 cm above the floor
@@ -360,7 +451,6 @@ function resize() {
 
   const hatch = [0, DEPTH / 2 - HATCH[1] - .06]   // in the middle, and as far in front as it can be
   scene.set(hatch, 52)
-  scene[55] = height
   scene[56] = tank[1]
 
   room = { tank, eye, hatch: { x: hatch[0], z: hatch[1], width: HATCH[0], depth: HATCH[1] }, bars: BARS }
@@ -389,8 +479,15 @@ function lamp(t) {
   return 1 + .05 * Math.sin(t * 2.3) * Math.sin(t * 5.1) - dip * .5 * (.5 + .5 * Math.sin(t * 23) * Math.sin(t * 9.7))
 }
 
+// When the graphics card falls behind, a picture is left out. In a queue they would come late and unevenly.
+let waiting = 0
 function frame(now) {
   report(now)
+  if (waiting < 2) paint(now)
+  requestAnimationFrame(frame)
+}
+
+function paint(now) {
   resize()
   scene[35] = now / 1000
   scene[39] = lamp(now / 1000)
@@ -401,12 +498,13 @@ function frame(now) {
   scene[51] = Math.min(Math.max(performance.timeOrigin + now - blood.at, 0), 34) / 1000
   device.queue.writeBuffer(sceneBuffer, 0, scene)
 
+  clock.on = !clock.busy && ++clock.turn % 8 === 0
   const encoder = device.createCommandEncoder()
   if (!concrete.baked) bakeConcrete(encoder)
   if (concrete.samples < HATCH_SAMPLES) lightHatch(encoder)
   const shadow = encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
     view: shadowMap.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store',
-  } })
+  }, ...stamp('beginning') })
   shadow.setPipeline(shadowPipeline)
   shadow.setBindGroup(0, sceneGroup)
   shadow.draw(14, BOXES.length)
@@ -476,17 +574,19 @@ function frame(now) {
   smoke.dispatchWorkgroups(Math.ceil(fog.size[0] / 8), Math.ceil(fog.size[1] / 8))
   smoke.end()
 
+  const screen = context.getCurrentTexture().createView({ format })
   const pass = encoder.beginRenderPass({
     colorAttachments: [{
-      view: color.createView(), resolveTarget: context.getCurrentTexture().createView({ format }),
+      view: color.createView(), resolveTarget: small ? small.createView({ format }) : screen,
       loadOp: 'clear', storeOp: 'discard',
     }],
     depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+    ...small ? {} : stamp('end'),
   })
   pass.setBindGroup(0, sceneGroup)
   pass.setBindGroup(1, shadowGroup)
   pass.setBindGroup(2, field.read)
-  pass.setBindGroup(3, fog.read)
+  pass.setBindGroup(3, backdrop)
   pass.setPipeline(logoPipeline)
   pass.draw(14, BOXES.length)
   pass.setPipeline(wallPipeline)
@@ -500,9 +600,25 @@ function frame(now) {
     pass.draw(4)
   }
   pass.end()
+  if (small) {
+    upscaler.encode(encoder, { color: small }, { near: .1, far: 20, perspective: true })
+    const present = encoder.beginRenderPass({ colorAttachments: [{ view: screen, loadOp: 'clear', storeOp: 'store' }], ...stamp('end') })
+    present.setPipeline(presentPipeline)
+    present.setBindGroup(0, sceneGroup)
+    present.setBindGroup(1, sharp)
+    present.draw(3)
+    present.end()
+  }
+  if (clock.on) {
+    encoder.resolveQuerySet(clock.queries, 0, 2, clock.times, 0)
+    encoder.copyBufferToBuffer(clock.times, 0, clock.read, 0, 16)
+  }
   device.queue.submit([encoder.finish()])
-  requestAnimationFrame(frame)
+  waiting++
+  device.queue.onSubmittedWorkDone().then(() => { waiting--; finished++ })
+  if (clock.on) readClock()
 }
+await ready
 requestAnimationFrame(frame)
 
 // ---- math: column-major matrices, right-handed, depth 0..1 ----

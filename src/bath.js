@@ -35,7 +35,8 @@ onmessage = async ({ data }) => {
 // The cell of the page as a grid with one layer of wall around it. The more particles, the smaller they and the
 // cells of the grid are, so the same volume of blood comes in.
 function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
-  const CELL = Math.cbrt(VOLUME * REST / particles)
+  const volume = Math.min(VOLUME, LEVEL * tank[0] * tank[2])   // a narrow cell needs less blood to reach the same level
+  const CELL = Math.cbrt(volume * REST / particles)
   const n = tank.map(size => Math.round(size / CELL) + 2)
   const cell = tank.map((size, i) => size / (n[i] - 2))
   const roof = n[1] - 1
@@ -64,9 +65,8 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
 
   const speed = POUR.speed / cell[1]
   // Smaller cells smooth the flow less. This makes up for it, so blood is as thick with any number of particles.
-  const flip = 1 - (1 - FLIP) * (particles / 20000) ** (2 / 3)
-  // A narrow cell needs less blood to reach the same level.
-  const limit = Math.min(particles, Math.round(LEVEL / cell[1] * (n[0] - 2) * (n[2] - 2) * REST)) & ~3
+  const flip = 1 - (1 - FLIP) * (particles / 20000 * VOLUME / volume) ** (2 / 3)
+  const limit = particles & ~3
   let count = 0, owed = 0, steps = 0, held = null
 
   const toGrid = ([x, y, z]) => [x / cell[0] + n[0] / 2, y / cell[1] + 1, z / cell[2] + n[2] / 2]

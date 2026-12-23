@@ -19,6 +19,7 @@ struct Scene {
   pixels: f32,      // height of the picture
   top: f32,         // height of the blood's field, it reaches up into the shaft
   size: f32,        // radius of the ball, 0 when there is none
+  scaled: f32,      // 1 when the picture is scaled up afterwards
   ball: vec4f,      // where it is, and how bright it glows
   push: vec3f,      // how fast it moves
   frame: f32,       // counts up to 1024 and starts again
@@ -253,9 +254,18 @@ fn develop(color: vec3f, p: vec3f, pixel: vec2f) -> vec4f {
   // Washed out like old film, but not the blood: grey would turn its red pink.
   let red = smoothstep(.45, .7, 1. - max(c.g, c.b) / max(c.r, 1e-4));
   c = mix(vec3f(dot(c, vec3f(.3, .6, .1))), c, mix(.85, 1., red));
-  let t = floor(fract(scene.time) * 24.);
-  let film = hash(vec3i(vec2i(pixel), i32(t))) - .5;
-  return vec4f(max(c + film * (.004 + .035 * sqrt(max(c.g, 0.))), vec3f(0)), 1);
+  return vec4f(select(grainy(c, pixel), c, scene.scaled > 0.), 1);
+}
+fn grainy(c: vec3f, pixel: vec2f) -> vec3f {
+  let film = hash(vec3i(vec2i(pixel), i32(fract(scene.time) * 24.))) - .5;
+  return max(c + film * (.004 + .035 * sqrt(max(c.g, 0.))), vec3f(0));
+}
+
+// Puts the picture from the upscaler on the screen. It comes in sRGB, and the grain is as fine as the screen.
+@group(1) @binding(0) var upscaled: texture_2d<f32>;
+@fragment fn presentFragment(v: Screen) -> @location(0) vec4f {
+  let c = max(textureLoad(upscaled, vec2i(v.clip.xy), 0).rgb, vec3f(0));
+  return vec4f(grainy(select(pow((c + .055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(.04045)), v.clip.xy), 1);
 }
 
 // ---- concrete ----

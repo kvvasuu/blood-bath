@@ -10,6 +10,8 @@ The whole simulation is written in [Blood](https://blood-lang.org) and compiled 
 
 WebGPU only draws the result. It turns the particles into a density field and ray-marches the surface. There is no 3D engine and there are no textures or model files.
 
+Phones draw the picture at half the size, and [@pmndrs/upscaler](https://github.com/pmndrs/upscaler) (FSR 1) scales it up. Other devices start at full size and only switch when they are too slow. The switch in the corner shows the difference.
+
 | | |
 |---|---|
 | [`sim/bath.blood`](sim/bath.blood) | the fluid, in Blood |
@@ -23,6 +25,8 @@ WebGPU only draws the result. It turns the particles into a density field and ra
 npm install
 npm run dev
 ```
+
+To try it on a phone in the same network, use `npm run phone`. Browsers only allow WebGPU over https, so the page gets a certificate made on the spot, and the phone warns about it once.
 
 The compiled module is in the repository, so you only need Blood to change the simulation. That takes Linux or WSL with Blood 0.0.19, `clang-19` and `lld-19`:
 
