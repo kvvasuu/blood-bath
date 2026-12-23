@@ -398,12 +398,13 @@ fn beside(p: vec3f) -> f32 {
   return length(max(abs(p.xz - scene.hatch) - HATCH, vec2f(0)));
 }
 
-fn wallTone(p: vec3f, n: vec3f) -> vec3f {
+// joint: how much of the pixel is a joint.
+fn wallTone(p: vec3f, n: vec3f, joint: f32) -> vec3f {
   let f = form(p, n);
   var c = tone(p) * mix(.84, 1.12, f.id);
   let upright = f32(n.y == 0.);
   // Joints leak a little cement, tie holes are deep and weep.
-  c *= 1. - .55 * smoothstep(.006, .002, f.seam) - .16 * smoothstep(.07, 0., f.seam) * noise(p * 9.);
+  c *= 1. - .55 * joint - .16 * smoothstep(.07, 0., f.seam) * noise(p * 9.);
   c *= 1. - upright * .8 * smoothstep(.021, .015, f.tie);
   let weep = smoothstep(.02, .004, abs(f.below.x + (noise(p * 14.) - .5) * .02)) * smoothstep(0., -.03, f.below.y) * smoothstep(-.34, -.05, f.below.y);
   c *= 1. - upright * .4 * weep * step(.45, hash(vec3i(floor(p * 2.) + n * 3.)));
@@ -435,6 +436,8 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
 
 @fragment fn wallBake(v: Wall) -> Baked {
   let e = max(length(fwidth(v.p)) * .5, .0015);
+  let right = dpdx(v.p) / 3.;
+  let down = dpdy(v.p) / 3.;
   var p = v.p;
   var n = v.n;
   var rust = 0.;
@@ -448,6 +451,9 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
     rust = smoothstep(.05, .0, along + (noise(p * vec3f(50., 7., 50.)) - .5) * .06) * smoothstep(BAR_RISE + .03, BAR_RISE - .03, q.y);
     rust *= exp(-25. * beside(p));
   }
+  // On a small screen a joint is thinner than a pixel and would break up into dashes, so this looks at nine places in each.
+  var joint = 0.;
+  for (var i = 0; i < 9; i++) { joint += smoothstep(.006, .002, form(p + right * f32(i % 3 - 1) + down * f32(i / 3 - 1), n).seam) / 9.; }
   var slope = vec3f(-wallRelief(p, n));
   for (var i = 0; i < 3; i++) { slope[i] += wallRelief(p + e * vec3f(vec3(i) == vec3(0, 1, 2)), n); }
   let puddle = smoothstep(.42, .6, fbm(p * vec3f(1.7, 1, 1.7) + 3., 3)) * f32(v.n.y > .5);
@@ -455,7 +461,7 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
   let turn = vec4f(sign(slope) * sqrt(min(abs(slope) * .5, vec3f(1))) * .5 + .5, kind(v.n));
   // Right beside the logo hardly any light gets in.
   let open = openAt(v.p, v.n) * (1. - .6 * exp(-22. * max(boxes(v.p), 0.)));
-  return bake(p, .27 * wallTone(p, n) * mix(vec3f(1), vec3f(.5, .27, .15), rust * .7), turn, puddle, vec4f(0, open, 0));
+  return bake(p, .27 * wallTone(p, n, joint) * mix(vec3f(1), vec3f(.5, .27, .15), rust * .7), turn, puddle, vec4f(0, open, 0));
 }
 
 @fragment fn wallFragment(v: Wall) -> @location(0) vec4f {

@@ -2,28 +2,98 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
-<title>Blood Bath</title>
+<link rel="icon" href="/src/favicon.svg">
+<title>PMNDRS × Blood</title>
 <style>
   html { color-scheme: dark; }
-  html, body { margin: 0; height: 100%; background: #000; color: #8a8580; font: 16px/1.5 system-ui, sans-serif; }
-  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: none; }
-  output { position: fixed; left: 1.25rem; bottom: 1rem; font: 12px/1 ui-monospace, monospace; opacity: .7; pointer-events: none; }
-  form { position: fixed; right: 1.25rem; bottom: 1rem; display: flex; align-items: center; gap: .75rem 1.5rem; }
-  label { display: flex; align-items: center; gap: .6rem; font: 12px/1 ui-monospace, monospace; opacity: .7; }
+  html, body { position: relative; margin: 0; height: 100%; background: #000; }
+  body { color: #8a8580; font: 12px/1.5 ui-monospace, monospace; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  canvas, output, form, button { opacity: 0; transition: opacity 1s; }
+  .ready canvas { opacity: 1; cursor: none; }
+  .ready :is(form, button) { opacity: 1; }
+  .ready output { opacity: .7; }
+  p { position: fixed; inset: 0; display: grid; place-content: center; padding: 2rem; font-size: 16px; }
+
+  output { position: fixed; left: 1.25rem; bottom: .8rem; pointer-events: none; }
+  output > * + ::before { content: '· '; }
+  output * { font-style: normal; }
+  form { position: fixed; inset: auto 1.25rem .8rem auto; display: flex; align-items: center; gap: .75rem 1.5rem; margin: 0; padding: 0; border: 0; color: inherit; background: none; overflow: visible; }
+  label { display: flex; align-items: center; gap: .6rem; opacity: .7; }
   label:hover, label:focus-within { opacity: 1; }
-  select { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
   label span { min-width: 6ch; text-align: right; }
+  select { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
   input { width: 9rem; margin: 0; accent-color: #a01210; cursor: pointer; }
+  button { display: none; }
   @media (max-width: 1280px) { output { bottom: 2.5rem; } }
-  @media (max-width: 480px) { output { bottom: 4.5rem; } form { flex-direction: column; align-items: end; } select { font-size: 16px; } }
-  p { margin: 0; padding: 2rem; }
+  /* On a phone everything fits below the surface of the blood, and the controls wait behind a button. */
+  @media (max-width: 480px), (pointer: coarse) {
+    .ready output { opacity: 1; }
+    output { left: 1rem; right: 6rem; bottom: .75rem; display: flex; flex-wrap: wrap; column-gap: 1.5em; font-size: 11px; line-height: 1.35; }
+    output > * + ::before { content: none; }
+    output i { display: none; }
+    output em { order: -1; flex-basis: 100%; }
+    button { display: block; position: fixed; right: 0; bottom: 0; padding: 1rem; font: inherit; font-size: 11px; line-height: 1; color: inherit; background: none; border: 0; }
+    form { inset: auto 1rem 3.5rem auto; flex-direction: column; align-items: end; padding: 1rem 1.25rem; background: #000c; }
+    form:not(:popover-open) { display: none; }
+    select { font-size: 16px; }
+    input { width: min(11rem, 40vw); height: 2rem; }
+  }
+
+  /* The loader is the logo right where it will stand in the cell, and blood runs down over it: main.js moves --level from 0 to 1. */
+  #loader { position: absolute; inset: 0; width: 100%; height: 92.079%; pointer-events: none; --level: .03; animation: appear .5s .1s both; }
+  #loader .logo { transition: opacity .6s; }
+  #loader .layer { transform: translateY(calc(var(--level) * var(--level) * 660px)); transition: transform 1.7s cubic-bezier(.4, .3, .3, 1); }
+  #loader .drip { transform: translateY(calc(var(--level) * var(--k) * 700px)); transition: transform calc(1s + var(--k) * .8s) cubic-bezier(.3, .4, .3, 1); animation: creep 20s cubic-bezier(.1, .4, .6, 1) both; }
+  .ready #loader .logo { opacity: 0; }
+  .ready #loader :is(.layer, .drip) { transition-duration: .5s; }
+  .ready #loader .blood { transform: translateY(1150px); transition: transform 1.1s .2s cubic-bezier(.6, 0, .9, .7); }
+  @keyframes creep { to { translate: 0 calc(var(--k) * 190px); } }
+  @keyframes appear { from { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    #loader .blood { display: none; }
+    #loader .logo { animation: appear 1.2s infinite alternate; }
+  }
 </style>
 <canvas></canvas>
 <output></output>
-<form>
+<button popovertarget="settings">settings</button>
+<form id="settings" popover>
   <label>upscaler <select><option value="1">off</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
   <label>particles <input type="range" min="10000" max="100000" step="1000" value="20000"><span></span></label>
 </form>
+<svg id="loader" viewBox="-429 -912 858 912" preserveAspectRatio="xMidYMax meet" role="img" aria-label="Loading">
+  <defs>
+    <path id="logo" d="M-100-200h200v200h-200zM-312-413h200v200h-200zM-100-413h200v200h-200zM-100-627h414v414h-201v-213h-213z"/>
+    <clipPath id="inside"><use href="#logo"/></clipPath>
+    <linearGradient id="grey" gradientUnits="userSpaceOnUse" x1="0" y1="-627" x2="0" y2="0"><stop stop-color="#565a57"/><stop offset="1" stop-color="#141614"/></linearGradient>
+    <linearGradient id="red"><stop stop-color="#430402"/><stop offset=".3" stop-color="#94110b"/><stop offset=".65" stop-color="#740906"/><stop offset="1" stop-color="#360201"/></linearGradient>
+    <linearGradient id="thin" gradientUnits="userSpaceOnUse" x1="0" y1="-200" x2="0" y2="-30"><stop stop-color="#650704" stop-opacity=".85"/><stop offset="1" stop-color="#650704" stop-opacity="0"/></linearGradient>
+    <path id="run" d="M0-900C-3-840-7-780-7-640V-40C-7-26-10-20-10-10A10 10 0 0 0 10-10C10-20 7-26 7-40V-640C7-780 3-840 0-900z"/>
+    <g id="drip">
+      <use href="#run" fill="url(#red)"/>
+      <use href="#run" fill="url(#thin)"/>
+      <path fill="none" stroke="#e8776a" stroke-opacity=".5" stroke-width="1.8" stroke-linecap="round" d="M-5.5-19C-6.5-15-6.8-12-5.8-7"/>
+    </g>
+  </defs>
+  <use class="logo" href="#logo" fill="url(#grey)"/>
+  <g clip-path="url(#inside)"><g transform="translate(0 -627)"><g class="blood">
+    <path class="layer" fill="#650704" d="M-340-800V0H-289A7 9 0 0 1 -275 0H-248A20 24 0 0 1 -209 0H-197A18 23 0 0 1 -161 0H-139A6 8 0 0 1 -127 0H-117A17 21 0 0 1 -84 0H-60A8 9 0 0 1 -45 0H-31A25 31 0 0 1 19 0H49A14 18 0 0 1 77 0H89A20 25 0 0 1 129 0H149A4 4 0 0 1 156 0H184A18 23 0 0 1 220 0H232A10 12 0 0 1 251 0H273A10 12 0 0 1 292 0H306H340V-800H292A10 17 0 0 1 273-800H251A10 17 0 0 1 232-800H220A18 32 0 0 1 184-800H156A4 6 0 0 1 149-800H129A20 36 0 0 1 89-800H77A14 25 0 0 1 49-800H19A25 45 0 0 1 -31-800H-45A8 14 0 0 1 -60-800H-84A17 30 0 0 1 -117-800H-127A6 11 0 0 1 -139-800H-161A18 32 0 0 1 -197-800H-209A20 35 0 0 1 -248-800H-275A7 13 0 0 1 -289-800H-305z"/>
+    <g class="drip" style="--k:1.02"><use href="#drip" transform="translate(-297) scale(0.9)"/></g>
+    <g class="drip" style="--k:1.3"><use href="#drip" transform="translate(-262) scale(1.5)"/></g>
+    <g class="drip" style="--k:0.82"><use href="#drip" transform="translate(-203) scale(0.7)"/></g>
+    <g class="drip" style="--k:1.12"><use href="#drip" transform="translate(-150) scale(1.2)"/></g>
+    <g class="drip" style="--k:0.7"><use href="#drip" transform="translate(-122) scale(0.6)"/></g>
+    <g class="drip" style="--k:1.24"><use href="#drip" transform="translate(-72) scale(1.35)"/></g>
+    <g class="drip" style="--k:0.86"><use href="#drip" transform="translate(-38) scale(0.75)"/></g>
+    <g class="drip" style="--k:1.5"><use href="#drip" transform="translate(34) scale(1.65)"/></g>
+    <g class="drip" style="--k:0.78"><use href="#drip" transform="translate(83) scale(0.7)"/></g>
+    <g class="drip" style="--k:0.98"><use href="#drip" transform="translate(139) scale(1.1)"/></g>
+    <g class="drip" style="--k:1.42"><use href="#drip" transform="translate(170) scale(1.6)"/></g>
+    <g class="drip" style="--k:0.74"><use href="#drip" transform="translate(226) scale(0.65)"/></g>
+    <g class="drip" style="--k:1.18"><use href="#drip" transform="translate(262) scale(1.25)"/></g>
+    <g class="drip" style="--k:0.9"><use href="#drip" transform="translate(299) scale(0.8)"/></g>
+  </g></g></g>
+</svg>
 <script type="module" src="/src/main.js"></script>
 </html>

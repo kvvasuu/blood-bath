@@ -10,7 +10,7 @@ The whole simulation is written in [Blood](https://blood-lang.org) and compiled 
 
 WebGPU only draws the result. It turns the particles into a density field and ray-marches the surface. There is no 3D engine and there are no textures or model files.
 
-Phones draw the picture at half the size, and [@pmndrs/upscaler](https://github.com/pmndrs/upscaler) (FSR 1) scales it up. Other devices start at full size and only switch when they are too slow. The switch in the corner shows the difference.
+Phones draw the picture at half the size, and [@pmndrs/upscaler](https://github.com/pmndrs/upscaler) (FSR 1) scales it up. Other devices start at full size and only switch when they are too slow. The switch in the corner shows the difference, on a phone it is under `settings`.
 
 | | |
 |---|---|

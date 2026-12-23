@@ -13,7 +13,7 @@ const HATCH = [1.15, .62], BARS = { gap: .29, radius: .034, rise: .13 }   // the
 const MAX_PARTICLES = 100000, FINER = 4   // voxels of the surface per cell of the simulation
 const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
 const SAMPLES = 4
-const HATCH_SAMPLES = 128   // for every pixel of the hatch, two in a frame
+const HATCH_SAMPLES = 128   // for every pixel of the hatch, a few in every frame
 const BARE = ['rgba8unorm', 'rgba8unorm', 'rgba8unorm', 'rgba16float'], HATCH_PICTURE = Array(3).fill('rgba16float')   // what is worked out once
 const LIGHT = [130, 130, 64]   // directions around the ball and distances from it, as in ball.wgsl
 const FOG = [96, 48], WIND = .08   // cells from the floor to the ceiling and from the glass to the back wall, and the size of the cells of moving air
@@ -21,11 +21,12 @@ const FOG = [96, 48], WIND = .08   // cells from the floor to the ceiling and fr
 // ---- device ----
 
 const canvas = document.querySelector('canvas')
-const adapter = await navigator.gpu?.requestAdapter()
-if (!adapter) {
-  canvas.outerHTML = '<p>This demo needs a browser with WebGPU.</p>'
-  throw Error('WebGPU unavailable')
+const loader = document.querySelector('#loader')
+function fail(text) {
+  loader.outerHTML = `<p>${text}</p>`
+  throw Error(text)
 }
+const adapter = await navigator.gpu?.requestAdapter() ?? fail('This demo needs a browser with WebGPU.')
 const timed = adapter.features.has('timestamp-query')
 const device = await adapter.requestDevice({ requiredFeatures: timed ? ['timestamp-query'] : [] })
 const context = canvas.getContext('webgpu')
@@ -89,6 +90,9 @@ const windLayout = device.createBindGroupLayout({ entries: [
   ...[4, 5].map(binding => ({ binding, visibility: COMPUTE, buffer: { type: 'storage' } })),
 ] })
 const particleLayout = device.createBindGroupLayout({ entries: [{ binding: 2, visibility: VERTEX | COMPUTE, buffer: { type: 'read-only-storage' } }] })
+const emptyLayout = device.createBindGroupLayout({ entries: [] })
+const layout = (...bindGroupLayouts) => device.createPipelineLayout({ bindGroupLayouts })
+const emptyGroup = device.createBindGroup({ layout: emptyLayout, entries: [] })
 const particleGroup = device.createBindGroup({ layout: particleLayout, entries: [{ binding: 2, resource: { buffer: particleBuffer } }] })
 const sceneGroup = device.createBindGroup({ layout: sceneLayout, entries: [{ binding: 0, resource: { buffer: sceneBuffer } }] })
 const shadowGroup = device.createBindGroup({ layout: shadowLayout, entries: [
@@ -175,7 +179,7 @@ function bakeConcrete(encoder) {
   pass.end()
   concrete.baked = true
 }
-// Works two more samples into the picture of the hatch.
+// Works two more samples into the picture of the hatch, or eight while nobody sees it.
 function lightHatch(encoder) {
   const pass = encoder.beginRenderPass({ colorAttachments: concrete.hatch.map(view => ({ view, loadOp: concrete.samples ? 'load' : 'clear', storeOp: 'store' })) })
   pass.setPipeline(hatchPipeline)
@@ -183,80 +187,13 @@ function lightHatch(encoder) {
   pass.setBindGroup(1, emptyGroup)
   pass.setBindGroup(2, emptyGroup)
   pass.setBindGroup(3, concrete.read)
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < (shown ? 2 : 8); i++) {
     const share = 1 / ++concrete.samples
     pass.setBlendConstant([share, share, share, share])
     pass.draw(3, 1, 0, concrete.samples)
   }
   pass.end()
 }
-
-// ---- pipelines ----
-
-const emptyLayout = device.createBindGroupLayout({ entries: [] })
-const emptyGroup = device.createBindGroup({ layout: emptyLayout, entries: [] })
-const layout = (...bindGroupLayouts) => device.createPipelineLayout({ bindGroupLayouts })
-const visible = layout(sceneLayout, shadowLayout, fieldLayout, fogLayout)
-const over = srcFactor => ({ color: { srcFactor, dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } })
-const average = { srcFactor: 'constant', dstFactor: 'one-minus-constant' }
-
-// Into the picture.
-const draw = (name, { vertex = name, blend, topology, cullMode, depthWriteEnabled = true } = {}) => device.createRenderPipelineAsync({
-  layout: visible,
-  vertex: { module, entryPoint: vertex + 'Vertex' },
-  fragment: { module, entryPoint: name + 'Fragment', targets: [{ format, blend }] },
-  primitive: { topology, cullMode },
-  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled },
-  multisample: { count: SAMPLES },
-})
-// Into the textures of the bare concrete.
-const bake = (name, primitive) => device.createRenderPipelineAsync({
-  layout: layout(sceneLayout),
-  vertex: { module, entryPoint: name + 'Vertex' },
-  fragment: { module, entryPoint: name + 'Bake', targets: BARE.map(format => ({ format })) },
-  primitive,
-})
-// Into the shadow map.
-const shade = (entryPoint, { layouts = [], fragment } = {}) => device.createRenderPipelineAsync({
-  layout: layout(sceneLayout, ...layouts),
-  vertex: { module, entryPoint },
-  fragment: fragment && { module, entryPoint: fragment, targets: [] },
-  primitive: { topology: 'triangle-strip' },
-  depthStencil: { format: 'depth32float', depthCompare: 'less', depthWriteEnabled: true },
-})
-const compute = (entryPoints, ...layouts) => entryPoints.map(entryPoint =>
-  device.createComputePipelineAsync({ layout: layout(sceneLayout, ...layouts), compute: { module, entryPoint } }))
-
-// All at once. One after the other they would take five seconds on the first visit.
-const [
-  logoBakePipeline, wallBakePipeline, hatchPipeline,
-  logoPipeline, wallPipeline, bloodPipeline, ballPipeline,
-  shadowPipeline, dropPipeline, ballShadowPipeline,
-  fogLightPipeline, fogSumPipeline, reachPipeline, lightMapPipeline,
-  windPushPipeline, windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline,
-  splatPipeline, ...blurPipelines
-] = await Promise.all([
-  bake('logo', { topology: 'triangle-strip', cullMode: 'back' }),
-  bake('wall'),
-  device.createRenderPipelineAsync({
-    layout: layout(sceneLayout, emptyLayout, emptyLayout, concreteLayout),
-    vertex: { module, entryPoint: 'hatchVertex' },
-    fragment: { module, entryPoint: 'hatchFragment', targets: HATCH_PICTURE.map(format => ({ format, blend: { color: average, alpha: average } })) },
-  }),
-  draw('logo', { topology: 'triangle-strip', cullMode: 'back' }),
-  draw('wall'),
-  draw('blood', { vertex: 'screen', blend: over('src-alpha') }),
-  draw('ball', { blend: over('one'), topology: 'triangle-strip', depthWriteEnabled: false }),
-  shade('logoShadowVertex'),
-  shade('dropVertex', { layouts: [particleLayout, fieldLayout] }),
-  shade('ballShadowVertex', { fragment: 'ballShadowFragment' }),
-  ...compute(['fogLight', 'fogSum'], shadowLayout, fieldLayout, fogPassLayout),
-  ...compute(['reach'], reachLayout, fieldLayout),
-  ...compute(['lightMap'], lightLayout, fieldLayout),
-  ...compute(['windPush'], particleLayout, fieldLayout, windLayout),
-  ...compute(['windBlow', 'windEven', 'windOdd', 'windFlow'], emptyLayout, fieldLayout, windLayout),
-  ...compute(['splat', 'blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ'], splatLayout, fieldLayout),
-])
 
 // ---- simulation ----
 
@@ -265,7 +202,16 @@ const worker = new Worker(new URL('./bath.js', import.meta.url), { type: 'module
 const blood = { id: 0, count: 0, at: 0, ms: 0 }
 let logoMap = null   // distance to the outline of the logo, 8 samples per cell
 
-worker.onerror = e => console.error('simulation:', e.message)
+worker.onerror = e => {
+  console.error('simulation:', e.message)
+  if (!shown) fail('The simulation could not start.')
+}
+// The simulation takes a step for every buffer it gets back. It gets none before the first picture, and none in a hidden tab.
+let buffers = [], shown = false
+function pourOn() {
+  if (shown && !document.hidden) buffers.splice(0).forEach(buffer => worker.postMessage({ buffer }, [buffer]))
+}
+document.addEventListener('visibilitychange', pourOn)
 worker.onmessage = ({ data }) => {
   if (data.id !== blood.id) return
   if (data.shape) {
@@ -274,27 +220,27 @@ worker.onmessage = ({ data }) => {
     logoMap = shape
     scene.set([n[0] / 2, 1, n[2] / 2, cell[0] * .4, ...cell], 44)
     scene[56] = (n[1] - 2) * cell[1]
+    buffers = data.buffers
+    pourOn()
     return
   }
   const { buffer, count, at, ms } = data
   device.queue.writeBuffer(particleBuffer, 0, buffer, 0, count * 32)
-  worker.postMessage({ buffer }, [buffer])
-  Object.assign(blood, { count, at, ms: blood.ms + (ms - blood.ms) * .05 })
+  buffers.push(buffer)
+  pourOn()
+  Object.assign(blood, { count, at, ms: blood.ms + (ms - blood.ms) * (blood.ms ? .05 : 1) })
   scene[54] = count
 }
 // Twice a second. It counts the pictures the graphics card has finished, not the ones the page has asked for.
-let finished = 0, since = performance.now()
+let finished = 0, since = 0
 const handheld = matchMedia('(pointer: coarse)').matches   // a phone or a tablet
 const hint = handheld ? 'drag to stir, tap for light' : 'move to stir, click for light'
 function report(now) {
-  if (now - since < 500) return
   const fps = finished / (now - since) * 1000
   ease(fps)
-  const text = [`${Math.round(fps)} fps`]
-  if (blood.count) text.push(`${blood.count.toLocaleString('en')} particles`, `Blood ${blood.ms.toFixed(1)} ms a step`)
-  if (clock.ms) text.push(`WebGPU ${clock.ms.toFixed(1)} ms a frame`)
-  if (blood.count) text.push(hint)
-  status.textContent = text.join(' · ')
+  const gpu = clock.ms ? ` · WebGPU ${clock.ms.toFixed(1)} ms<i> a frame</i>` : ''
+  status.innerHTML = `<span>${Math.round(fps)} fps · ${blood.count.toLocaleString('en')} particles</span>
+    <span>Blood ${blood.ms.toFixed(1)} ms<i> a step</i>${gpu}</span> ${handheld && tapped ? '' : `<em>${hint}</em>`}`
   finished = 0
   since = now
 }
@@ -365,7 +311,7 @@ function point(e) {
   ball.target = [(e.clientX / canvas.clientWidth - .5) * scene[40], (.5 - e.clientY / canvas.clientHeight) * scene[41]]
 }
 // A lifted finger points nowhere, so on a touch screen the ball stays where it was for as long as it glows.
-let touch = false
+let touch = false, tapped = false
 canvas.addEventListener('pointerdown', e => {
   touch = e.pointerType === 'touch'
   point(e)
@@ -373,6 +319,7 @@ canvas.addEventListener('pointerdown', e => {
 canvas.addEventListener('pointermove', point)
 canvas.addEventListener('pointerleave', () => { if (!touch || !ball.on) ball.target = null })
 canvas.addEventListener('click', e => {
+  tapped = true
   ball.on = !ball.on
   if (touch) ball.on ? point(e) : ball.target = null
 })
@@ -408,6 +355,80 @@ function moveBall(dt) {
   scene[57] = radius * ball.size
   scene.set([...at, ball.glow, ...ball.speed], 60)
 }
+
+// ---- pipelines ----
+
+const visible = layout(sceneLayout, shadowLayout, fieldLayout, fogLayout)
+const over = srcFactor => ({ color: { srcFactor, dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } })
+const average = { srcFactor: 'constant', dstFactor: 'one-minus-constant' }
+
+// Into the picture.
+const draw = (name, { vertex = name, blend, topology, cullMode, depthWriteEnabled = true } = {}) => device.createRenderPipelineAsync({
+  layout: visible,
+  vertex: { module, entryPoint: vertex + 'Vertex' },
+  fragment: { module, entryPoint: name + 'Fragment', targets: [{ format, blend }] },
+  primitive: { topology, cullMode },
+  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled },
+  multisample: { count: SAMPLES },
+})
+// Into the textures of the bare concrete.
+const bake = (name, primitive) => device.createRenderPipelineAsync({
+  layout: layout(sceneLayout),
+  vertex: { module, entryPoint: name + 'Vertex' },
+  fragment: { module, entryPoint: name + 'Bake', targets: BARE.map(format => ({ format })) },
+  primitive,
+})
+// Into the shadow map.
+const shade = (entryPoint, { layouts = [], fragment } = {}) => device.createRenderPipelineAsync({
+  layout: layout(sceneLayout, ...layouts),
+  vertex: { module, entryPoint },
+  fragment: fragment && { module, entryPoint: fragment, targets: [] },
+  primitive: { topology: 'triangle-strip' },
+  depthStencil: { format: 'depth32float', depthCompare: 'less', depthWriteEnabled: true },
+})
+const compute = (entryPoints, ...layouts) => entryPoints.map(entryPoint =>
+  device.createComputePipelineAsync({ layout: layout(sceneLayout, ...layouts), compute: { module, entryPoint } }))
+
+// Blood runs further down the logo of the loader with every pipeline that is ready.
+let made = 0
+const counted = pipelines => pipelines.map(async pipeline => {
+  await pipeline
+  loader.style.setProperty('--level', ++made / (pipelines.length + 1))
+  return pipeline
+})
+// All at once. One after the other they would take five seconds on the first visit.
+const [
+  logoBakePipeline, wallBakePipeline, hatchPipeline,
+  logoPipeline, wallPipeline, bloodPipeline, ballPipeline,
+  shadowPipeline, dropPipeline, ballShadowPipeline,
+  fogLightPipeline, fogSumPipeline, reachPipeline, lightMapPipeline,
+  windPushPipeline, windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline,
+  splatPipeline, ...blurPipelines
+] = await Promise.all(counted([
+  bake('logo', { topology: 'triangle-strip', cullMode: 'back' }),
+  bake('wall'),
+  device.createRenderPipelineAsync({
+    layout: layout(sceneLayout, emptyLayout, emptyLayout, concreteLayout),
+    vertex: { module, entryPoint: 'hatchVertex' },
+    fragment: { module, entryPoint: 'hatchFragment', targets: HATCH_PICTURE.map(format => ({ format, blend: { color: average, alpha: average } })) },
+  }),
+  draw('logo', { topology: 'triangle-strip', cullMode: 'back' }),
+  draw('wall'),
+  draw('blood', { vertex: 'screen', blend: over('src-alpha') }),
+  draw('ball', { blend: over('one'), topology: 'triangle-strip', depthWriteEnabled: false }),
+  shade('logoShadowVertex'),
+  shade('dropVertex', { layouts: [particleLayout, fieldLayout] }),
+  shade('ballShadowVertex', { fragment: 'ballShadowFragment' }),
+  ...compute(['fogLight', 'fogSum'], shadowLayout, fieldLayout, fogPassLayout),
+  ...compute(['reach'], reachLayout, fieldLayout),
+  ...compute(['lightMap'], lightLayout, fieldLayout),
+  ...compute(['windPush'], particleLayout, fieldLayout, windLayout),
+  ...compute(['windBlow', 'windEven', 'windOdd', 'windFlow'], emptyLayout, fieldLayout, windLayout),
+  ...compute(['splat', 'blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ'], splatLayout, fieldLayout),
+])).catch(e => {
+  console.error(e)
+  fail('This graphics card cannot draw the scene.')
+})
 
 // ---- frame ----
 
@@ -473,7 +494,7 @@ function pour() {
   createField([1, 1, 1], { size: [1, 1], distance: [0] })
   logoMap = null
   clearTimeout(restart)
-  restart = setTimeout(() => worker.postMessage({ ...room, particles: slider.valueAsNumber, id: blood.id }), 200)
+  restart = setTimeout(() => worker.postMessage({ ...room, particles: slider.valueAsNumber, id: blood.id }), shown ? 200 : 0)
 }
 const slider = document.querySelector('input')
 const showCount = () => { slider.nextElementSibling.textContent = slider.valueAsNumber.toLocaleString('en') }
@@ -488,10 +509,20 @@ function lamp(t) {
   return 1 + .05 * Math.sin(t * 2.3) * Math.sin(t * 5.1) - dip * .5 * (.5 + .5 * Math.sin(t * 23) * Math.sin(t * 9.7))
 }
 
+// The cell, the blood and the numbers start together: when the first complete picture is done and the simulation is ready.
+function show() {
+  shown = true
+  pourOn()
+  report(performance.now())
+  loader.style.setProperty('--level', 1)
+  document.documentElement.className = 'ready'
+  setTimeout(() => loader.remove(), 1500)
+}
+
 // When the graphics card falls behind, a picture is left out. In a queue they would come late and unevenly.
 let waiting = 0
 function frame(now) {
-  report(now)
+  if (shown && now - since > 500) report(now)
   if (waiting < 2) paint(now)
   requestAnimationFrame(frame)
 }
@@ -629,10 +660,16 @@ function paint(now) {
   }
   device.queue.submit([encoder.finish()])
   waiting++
-  device.queue.onSubmittedWorkDone().then(() => { waiting--; finished++ })
+  const complete = concrete.samples === HATCH_SAMPLES
+  device.queue.onSubmittedWorkDone().then(() => {
+    waiting--
+    finished++
+    if (complete && buffers.length && !shown) show()
+  })
   if (clock.on) readClock()
 }
 await ready
+since = performance.now()
 requestAnimationFrame(frame)
 
 // ---- math: column-major matrices, right-handed, depth 0..1 ----

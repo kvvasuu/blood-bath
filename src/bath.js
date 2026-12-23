@@ -8,9 +8,10 @@ const GRAVITY = 12, ROUNDS = 20, STIFFNESS = 12, REST = 8, FINE = 8
 const SORT = 64   // steps
 const FLIP = .96, PULL = .5   // thicker blood: less FLIP, it is for 20,000 particles; streams that hold together better: more PULL
 const BOUNCE = .35, DRAG = { radius: .34, grip: .7 }   // how hard blood bounces off the ball, and how much of it comes along
-const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .17, speed: 2.8, delay: 2 }   // it wanders between right and left, half on the logo, half in front of it
+const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .17, speed: 2.8, delay: 1 }   // it wanders between right and left, half on the logo, half in front of it
 
 const module = fetch(wasm).then(r => r.arrayBuffer()).then(b => WebAssembly.compile(b))
+addEventListener('unhandledrejection', e => setTimeout(() => { throw e.reason }))   // the page only hears of errors outside promises
 let ball = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
 
 onmessage = async ({ data }) => {
@@ -25,11 +26,11 @@ onmessage = async ({ data }) => {
   const compiled = await module
   max = data.particles
   bath = fill(new WebAssembly.Instance(compiled, {}).exports, data)
-  spare = [new ArrayBuffer(max * 32), new ArrayBuffer(max * 32)]
-  waiting = false
-  due = performance.now()
-  postMessage({ id: bath.id, n: bath.n, cell: bath.cell, shape: bath.shape() })
-  tick()
+  // The page hands these buffers back as soon as it has a picture to show, and the first step waits for that.
+  const buffers = [new ArrayBuffer(max * 32), new ArrayBuffer(max * 32)]
+  spare = []
+  waiting = true
+  postMessage({ id: bath.id, n: bath.n, cell: bath.cell, shape: bath.shape(), buffers }, buffers)
 }
 
 // The cell of the page as a grid with one layer of wall around it. The more particles, the smaller they and the
