@@ -5,12 +5,14 @@ import ballCode from './ball.wgsl?raw'
 import fogCode from './fog.wgsl?raw'
 import hatchCode from './hatch.wgsl?raw'
 import logoCode from './logo.wgsl?raw'
+import sprayCode from './spray.wgsl?raw'
 
 // The glass is the screen: the cell takes its proportions and the camera looks straight at the back wall.
 const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2, SHAFT = .625   // metres, the shaft is the same as in bath.js
 const EYE_DISTANCE = 3.4
 const HATCH = [1.15, .62], BARS = { gap: .29, radius: .034, rise: .13 }   // the same as in scene.wgsl
 const MAX_PARTICLES = 100000, FINER = 4   // voxels of the surface per cell of the simulation
+const DROPS = 4096, SPOTS = 8192   // drops of the spray in the air, the same as in bath.js, and spots where some have landed
 const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
 const SAMPLES = 4
 const HATCH_SAMPLES = 128   // for every pixel of the hatch, a few in every frame
@@ -38,12 +40,14 @@ context.configure({ device, format: canvasFormat, viewFormats: [format] })
 const shapeCode = `const BOX_COUNT = ${BOXES.length};
 const BOXES = array(${BOXES.map(box => `vec4f(${box})`)});
 const LOGO_DEPTH = ${LOGO_DEPTH / 2};`
-const module = device.createShaderModule({ code: [shapeCode, sceneCode, hatchCode, logoCode, bloodCode, ballCode, fogCode].join('\n') })
+const module = device.createShaderModule({ code: [shapeCode, sceneCode, hatchCode, logoCode, bloodCode, ballCode, fogCode, sprayCode].join('\n') })
 
 // ---- resources ----
 
 // The particles, in blocks of four as the simulation has them.
 const particleBuffer = device.createBuffer({ size: MAX_PARTICLES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
+// The spray, see spray.wgsl.
+const [dropBuffer, spotBuffer] = [DROPS, SPOTS].map(count => device.createBuffer({ size: count * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }))
 
 const scene = new Float32Array(68)
 const sceneBuffer = device.createBuffer({ size: scene.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
@@ -199,7 +203,7 @@ function lightHatch(encoder) {
 
 const status = document.querySelector('output')
 const worker = new Worker(new URL('./bath.js', import.meta.url), { type: 'module' })
-const blood = { id: 0, count: 0, at: 0, ms: 0 }
+const blood = { id: 0, count: 0, drops: 0, at: 0, ms: 0 }
 let logoMap = null   // distance to the outline of the logo, 8 samples per cell
 
 worker.onerror = e => {
@@ -224,12 +228,26 @@ worker.onmessage = ({ data }) => {
     pourOn()
     return
   }
-  const { buffer, count, at, ms } = data
+  const { buffer, count, drops, landed, at, ms } = data
   device.queue.writeBuffer(particleBuffer, 0, buffer, 0, count * 32)
+  device.queue.writeBuffer(dropBuffer, 0, buffer, count * 32, drops * 32)
+  land(new Float32Array(buffer, (count + drops) * 32, landed * 8))
   buffers.push(buffer)
   pourOn()
-  Object.assign(blood, { count, at, ms: blood.ms + (ms - blood.ms) * (blood.ms ? .05 : 1) })
+  Object.assign(blood, { count, drops, at, ms: blood.ms + (ms - blood.ms) * (blood.ms ? .05 : 1) })
   scene[54] = count
+}
+// A new spot takes the place of the oldest one, and that has faded by then.
+const spots = { count: 0, times: new Float32Array(SPOTS) }
+function land(drops) {
+  if (!drops.length) return
+  const at = spots.count % SPOTS, fit = drops.subarray(0, (SPOTS - at) * 8), count = fit.length / 8, now = scene[35]
+  for (let i = 0; i < count; i++) fit[i * 8 + 7] = now
+  spots.times.fill(now, at, at + count)
+  device.queue.writeBuffer(spotBuffer, at * 32, fit)
+  spots.count += count
+  scene[59] = spots.count < SPOTS ? -99 : spots.times[spots.count % SPOTS]
+  land(drops.subarray(count * 8))
 }
 // Twice a second. It counts the pictures the graphics card has finished, not the ones the page has asked for.
 let finished = 0, since = 0
@@ -363,14 +381,18 @@ const over = srcFactor => ({ color: { srcFactor, dstFactor: 'one-minus-src-alpha
 const average = { srcFactor: 'constant', dstFactor: 'one-minus-constant' }
 
 // Into the picture.
-const draw = (name, { vertex = name, blend, topology, cullMode, depthWriteEnabled = true } = {}) => device.createRenderPipelineAsync({
+const draw = (name, { vertex = name, buffers, blend, topology, cullMode, depthCompare = 'less', depthWriteEnabled = true } = {}) => device.createRenderPipelineAsync({
   layout: visible,
-  vertex: { module, entryPoint: vertex + 'Vertex' },
+  vertex: { module, entryPoint: vertex + 'Vertex', buffers },
   fragment: { module, entryPoint: name + 'Fragment', targets: [{ format, blend }] },
   primitive: { topology, cullMode },
-  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled },
+  depthStencil: { format: 'depth24plus', depthCompare, depthWriteEnabled },
   multisample: { count: SAMPLES },
 })
+// A little square for every drop or spot.
+const speck = { topology: 'triangle-strip', blend: over('src-alpha'), depthWriteEnabled: false, buffers: [
+  { arrayStride: 32, stepMode: 'instance', attributes: [0, 1].map(i => ({ shaderLocation: i, offset: i * 16, format: 'float32x4' })) },
+] }
 // Into the textures of the bare concrete.
 const bake = (name, primitive) => device.createRenderPipelineAsync({
   layout: layout(sceneLayout),
@@ -400,7 +422,7 @@ const counted = pipelines => pipelines.map(async pipeline => {
 // All at once. One after the other they would take five seconds on the first visit.
 const [
   logoBakePipeline, wallBakePipeline, hatchPipeline,
-  logoPipeline, wallPipeline, bloodPipeline, ballPipeline,
+  logoPipeline, wallPipeline, bloodPipeline, ballPipeline, streakPipeline, spotPipeline,
   shadowPipeline, dropPipeline, ballShadowPipeline,
   fogLightPipeline, fogSumPipeline, reachPipeline, lightMapPipeline,
   windPushPipeline, windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline,
@@ -417,6 +439,8 @@ const [
   draw('wall'),
   draw('blood', { vertex: 'screen', blend: over('src-alpha') }),
   draw('ball', { blend: over('one'), topology: 'triangle-strip', depthWriteEnabled: false }),
+  draw('streak', speck),
+  draw('spot', { ...speck, depthCompare: 'always' }),
   shade('logoShadowVertex'),
   shade('dropVertex', { layouts: [particleLayout, fieldLayout] }),
   shade('ballShadowVertex', { fragment: 'ballShadowFragment' }),
@@ -491,7 +515,7 @@ function build(aspect) {
 // Starts with an empty cell. Waits until the window or the slider has stopped changing.
 function pour() {
   blood.id++
-  blood.count = 0
+  blood.count = blood.drops = spots.count = 0
   createField([1, 1, 1], { size: [1, 1], distance: [0] })
   logoMap = null
   clearTimeout(restart)
@@ -637,9 +661,19 @@ function paint(now) {
   pass.draw(14, BOXES.length)
   pass.setPipeline(wallPipeline)
   pass.draw(30)
+  if (spots.count) {
+    pass.setPipeline(spotPipeline)
+    pass.setVertexBuffer(0, spotBuffer)
+    pass.draw(4, Math.min(spots.count, SPOTS))
+  }
   if (blood.count) {
     pass.setPipeline(bloodPipeline)
     pass.draw(3)
+  }
+  if (blood.drops) {
+    pass.setPipeline(streakPipeline)
+    pass.setVertexBuffer(0, dropBuffer)
+    pass.draw(4, blood.drops)
   }
   if (ball.size > .02) {
     pass.setPipeline(ballPipeline)

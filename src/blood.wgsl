@@ -1,11 +1,13 @@
 // ---- blood ----
 // The particles are spread over a grid four times finer than the simulation's and blurred into a smooth
 // density. There is blood wherever it exceeds LEVEL. Whatever the blood has touched stays stained.
+// How fast it moves travels along with the density: in the upper bits while it is summed up, in the second half after that.
 
 const LEVEL = .3;                         // the density at rest is 1
 const REST = 8. / 64.;                    // particles per voxel at rest
 const STREAK = .05;                       // seconds
 const STEPS = 8;
+const FASTEST = 8.;                       // metres per second
 const BLUR = array(.2957, .2247, .0987, .025, .0037);
 const SOFT = array(.3633, .2402, .0695, .0088);
 
@@ -15,11 +17,11 @@ struct Four { x: vec4f, y: vec4f, z: vec4f, around: vec4f, vx: vec4f, vy: vec4f,
 @group(1) @binding(2) var<storage, read> particles: array<Four>;
 @group(1) @binding(4) var<storage, read_write> splats: array<atomic<u32>>;
 @group(1) @binding(4) var<storage, read_write> counted: array<u32>;     // the same, once all are in
-@group(1) @binding(5) var<storage, read_write> workA: array<f32>;
-@group(1) @binding(6) var<storage, read_write> workB: array<f32>;
+@group(1) @binding(5) var<storage, read_write> workA: array<u32>;
+@group(1) @binding(6) var<storage, read_write> workB: array<u32>;
 @group(1) @binding(7) var<storage, read_write> stains: array<f32>;
 @group(1) @binding(8) var fieldOut: texture_storage_3d<rgba16float, write>;
-@group(1) @binding(9) var<storage, read_write> fine: array<f32>;
+@group(1) @binding(9) var<storage, read_write> fine: array<u32>;
 
 fn placeOf(i: u32) -> vec3f { return vec3f(particles[i / 4].x[i % 4], particles[i / 4].y[i % 4], particles[i / 4].z[i % 4]); }
 fn speedOf(i: u32) -> vec3f { return vec3f(particles[i / 4].vx[i % 4], particles[i / 4].vy[i % 4], particles[i / 4].vz[i % 4]); }
@@ -63,20 +65,25 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let spread = scene.cell.x * (.5 * film + 1.04 * rest);
   // Fast blood is drawn out into strands: every particle covers the way of the last few milliseconds.
   // Where there is little of it, it counts for more, or it would drop below LEVEL and vanish in mid air.
-  let long = length(v * scene.cell) * STREAK / (scene.cell.x / 4.);
-  let weight = mix(1., 2.6 * max(1., long / 3.4), smoothstep(.4, .12, around));
+  // A single particle in the air is a drop, some are larger than others.
+  let alone = smoothstep(.2, .09, around) * smoothstep(.5, 2., length(v * scene.cell));
+  let streak = STREAK * mix(1., .35, alone);
+  let long = length(v * scene.cell) * streak / (scene.cell.x / 4.);
+  let weight = mix(1., mix(2.6, mix(1.5, 2.3, fract(spin * 7.)), alone) * max(1., long / 3.4), smoothstep(.4, .12, around));
+  let fast = min(length(v * scene.cell) / FASTEST, 1.);
   for (var s = 0; s < STEPS; s++) {
     let turn = spiral(s, STEPS, spin) * spread;
     let back = f32(s) / f32(STEPS - 1);
     let share = weight * (1.4 - .8 * back) / f32(STEPS);      // drops get a tail
-    let q = world(p - v * back * STREAK, v) - near.xyz * max(near.w, 0.) * film + across * turn.x + along * turn.y;
+    let q = world(p - v * back * streak, v) - near.xyz * max(near.w, 0.) * film + across * turn.x + along * turn.y;
     let at = (q / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5)) * vec3f(size) - .5;
     let base = vec3i(floor(at));
     let part = fract(at);
     for (var c = 0; c < 8; c++) {
       let corner = vec3i(c & 1, (c >> 1) & 1, c >> 2);
       let w = mix(1. - part, part, vec3f(corner));
-      atomicAdd(&splats[index(base + corner, size)], u32(w.x * w.y * w.z * share * 4096. + .5));
+      let much = w.x * w.y * w.z * share;
+      atomicAdd(&splats[index(base + corner, size)], u32(much * 4096. + .5) + (u32(much * fast * 256. + .5) << 20));
     }
   }
 }
@@ -84,25 +91,28 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let size = vec3i(textureDimensions(fieldOut));
   let at = vec3i(id);
   if (any(at >= size)) { return; }
-  var sum = 0.;
-  for (var i = -4; i <= 4; i++) { sum += f32(counted[index(at + vec3i(i, 0, 0), size)]) * BLUR[abs(i)]; }
-  workA[index(at, size)] = sum / 4096. / REST;
+  var sum = vec2f(0);
+  for (var i = -4; i <= 4; i++) {
+    let both = counted[index(at + vec3i(i, 0, 0), size)];
+    sum += vec2f(vec2u(both & 0xfffff, both >> 20)) * BLUR[abs(i)];
+  }
+  workA[index(at, size)] = pack2x16float(sum / vec2f(4096, 256) / REST);
 }
 @compute @workgroup_size(8, 8, 4) fn blurY(@builtin(global_invocation_id) id: vec3u) {
   let size = vec3i(textureDimensions(fieldOut));
   let at = vec3i(id);
   if (any(at >= size)) { return; }
-  var sum = 0.;
-  for (var i = -4; i <= 4; i++) { sum += workA[index(at + vec3i(0, i, 0), size)] * BLUR[abs(i)]; }
-  workB[index(at, size)] = sum;
+  var sum = vec2f(0);
+  for (var i = -4; i <= 4; i++) { sum += unpack2x16float(workA[index(at + vec3i(0, i, 0), size)]) * BLUR[abs(i)]; }
+  workB[index(at, size)] = pack2x16float(sum);
 }
 @compute @workgroup_size(8, 8, 4) fn blurZ(@builtin(global_invocation_id) id: vec3u) {
   let size = vec3i(textureDimensions(fieldOut));
   let at = vec3i(id);
   if (any(at >= size)) { return; }
-  var sum = 0.;
-  for (var i = -4; i <= 4; i++) { sum += workB[index(at + vec3i(0, 0, i), size)] * BLUR[abs(i)]; }
-  fine[index(at, size)] = sum;
+  var sum = vec2f(0);
+  for (var i = -4; i <= 4; i++) { sum += unpack2x16float(workB[index(at + vec3i(0, 0, i), size)]) * BLUR[abs(i)]; }
+  fine[index(at, size)] = pack2x16float(sum);
 }
 
 // The same once more, twice as wide. Pools and streams take this one, it is as smooth as thick blood.
@@ -111,16 +121,16 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let at = vec3i(id);
   if (any(at >= size)) { return; }
   var sum = 0.;
-  for (var i = -3; i <= 3; i++) { sum += min(fine[index(at + vec3i(i * 2, 0, 0), size)], 1.2) * SOFT[abs(i)]; }
-  workA[index(at, size)] = sum;
+  for (var i = -3; i <= 3; i++) { sum += min(unpack2x16float(fine[index(at + vec3i(i * 2, 0, 0), size)]).x, 1.2) * SOFT[abs(i)]; }
+  workA[index(at, size)] = bitcast<u32>(sum);
 }
 @compute @workgroup_size(8, 8, 4) fn softY(@builtin(global_invocation_id) id: vec3u) {
   let size = vec3i(textureDimensions(fieldOut));
   let at = vec3i(id);
   if (any(at >= size)) { return; }
   var sum = 0.;
-  for (var i = -3; i <= 3; i++) { sum += workA[index(at + vec3i(0, i * 2, 0), size)] * SOFT[abs(i)]; }
-  workB[index(at, size)] = sum;
+  for (var i = -3; i <= 3; i++) { sum += bitcast<f32>(workA[index(at + vec3i(0, i * 2, 0), size)]) * SOFT[abs(i)]; }
+  workB[index(at, size)] = bitcast<u32>(sum);
 }
 
 @compute @workgroup_size(8, 8, 4) fn softZ(@builtin(global_invocation_id) id: vec3u) {
@@ -129,8 +139,9 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   if (any(at >= size)) { return; }
   let here = index(at, size);
   var soft = 0.;
-  for (var i = -3; i <= 3; i++) { soft += workB[index(at + vec3i(0, 0, i * 2), size)] * SOFT[abs(i)]; }
-  let sharp = fine[here];
+  for (var i = -3; i <= 3; i++) { soft += bitcast<f32>(workB[index(at + vec3i(0, 0, i * 2), size)]) * SOFT[abs(i)]; }
+  let both = unpack2x16float(fine[here]);
+  let sharp = both.x;
 
   // A stain runs down slowly, gets thinner on its way and fades within a minute or two.
   let above = stains[index(at + vec3i(0, 1, 0), size)] * .97;
@@ -145,7 +156,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let sum = max(soft * (1. - skin), sharp * mix(.8, 1., skin));
   // The logarithm of a blurred drop is a round parabola. Interpolated, it stays round, the density itself does not.
   let level = LEVEL * max(1. + .25 * log(max(sum, 1e-6) / LEVEL), 0.);
-  textureStore(fieldOut, at, vec4f(level, stain, 0, 1));
+  textureStore(fieldOut, at, vec4f(level, stain, both.y / max(sharp, 1e-3) * FASTEST, 1));
 }
 
 // The same particles seen from the light. They are hexagons: a round shape would need a fragment shader to cut it.
@@ -334,6 +345,22 @@ fn meet(start: vec3f, ray: vec3f, first: f32, far: f32) -> vec2f {
   return vec2f(t, 1. - max(LEVEL - here, 0.) / (steep * pixel + 1e-5));
 }
 
+// Which way noise rises. It takes the same eight numbers as the noise itself.
+fn rise(p: vec3f) -> vec3f {
+  let i = vec3i(floor(p));
+  let f = fract(p);
+  let u = f * f * (3. - 2. * f);
+  let a = hash(i);
+  let b = hash(i + vec3i(1, 0, 0)) - a;
+  let c = hash(i + vec3i(0, 1, 0)) - a;
+  let d = hash(i + vec3i(0, 0, 1)) - a;
+  let ab = hash(i + vec3i(1, 1, 0)) - a - b - c;
+  let ac = hash(i + vec3i(1, 0, 1)) - a - b - d;
+  let bc = hash(i + vec3i(0, 1, 1)) - a - c - d;
+  let abc = hash(i + 1) - a - b - c - d - ab - ac - bc;
+  return 6. * f * (1. - f) * (vec3f(b, c, d) + vec3f(ab, ab, ac) * u.yxx + vec3f(ac, bc, bc) * u.zzy + abc * u.yxx * u.zzy);
+}
+
 struct Lit {
   @location(0) color: vec4f,
   @builtin(frag_depth) depth: f32,
@@ -368,16 +395,18 @@ struct Lit {
   // Pressed against the glass it is flat, with a rounded edge, and nothing shines there.
   let flat = smoothstep(LEVEL, LEVEL * 1.27, contact);
   var n = normalize(slope(p, voxel) + slope(p, voxel * 2.) * .5 + ray * -1e-4);
-  // Falling blood has fine streaks that move down with it.
-  let falling = (1. - abs(n.y)) * .14;
-  let streak = vec3f(p.x * 26., (p.y + scene.time * 4.5) * 1.6, p.z * 26.);
-  n = normalize(n + (vec3f(noise(streak), .5, noise(streak + 40.)) - .5) * falling);
+  // Blood that moves is full of waves, drawn out along the way down. Without them it looks like a balloon.
+  let speed = textureSampleLevel(field, fieldSampler, p / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5), 0).z;
+  let wave = (p + vec3f(0, scene.time % 512. * 3.5, 0)) * vec3f(10, 5, 10);
+  n = bend(n, (rise(wave) * .45 + rise(wave * 2.5 + 9.) * .16) * smoothstep(.3, 3., speed));
   n = normalize(mix(n, vec3f(0, 0, 1), flat));
   let view = -ray;
 
   // Thin blood is bright red, deep blood nearly black, and strong light shines through the edges.
   let deep = depthAlong(p, normalize(ray - n));
-  let albedo = mix(vec3f(.04, .0005, .0003), vec3f(.06, .0008, .0004), exp(-deep * 15.));
+  // In the full light of the lamp it is darker than paint would be.
+  let calm = smoothstep(.7, .97, n.y);
+  let albedo = mix(vec3f(.04, .0005, .0003), vec3f(.06, .0008, .0004), exp(-deep * 15.)) * (1. - .25 * beam(p) * (1. - calm));
   var color = shade(p, Surface(albedo, n, 0., 1., 1., .005 + .032 * exp(-deep * 14.)), v.clip.xy);
   var lit = beam(p);
   if (lit > 0.) {
@@ -397,10 +426,11 @@ struct Lit {
   color += glow(p, ray);
 
   let bounce = reflect(ray, n);
-  let calm = smoothstep(.7, .97, n.y);
   // On the outline of a drop the mirror would be a bright line, thinner than a pixel.
-  let fresnel = (.03 + mix(.18, .9, calm) * pow(1. - clamp(dot(n, view), mix(.4, .2, calm), 1.), 5.)) * smoothstep(.0, .12, half.z - p.z);
-  let glint = pow(max(dot(bounce, scene.sun), 0.), 350.) * lit * scene.lamp * 14.;
+  let fresnel = (.03 + mix(.4, .9, calm) * pow(1. - clamp(dot(n, view), mix(.4, .2, calm), 1.), 5.)) * smoothstep(.0, .12, half.z - p.z);
+  // The lamp is far brighter than anything it lights: on falling blood it is a sharp white spot in a soft gloss.
+  let lamp = max(dot(bounce, scene.sun), 0.);
+  let glint = (pow(lamp, 350.) * mix(160., 14., calm) + pow(lamp, 30.) * 3. * (1. - calm)) * lit * scene.lamp;
   let to = scene.ball.xyz - p;
   let miss = length(cross(to, bounce)) + 9. * step(dot(to, bounce), 0.);
   // Pale concrete mirrored in a red stream looks pink, so only the calm pool mirrors it as it is.

@@ -20,6 +20,7 @@ struct Scene {
   top: f32,         // height of the blood's field, it reaches up into the shaft
   size: f32,        // radius of the ball, 0 when there is none
   scaled: f32,      // 1 when the picture is scaled up afterwards
+  wiped: f32,       // spots of blood from before this time are gone
   ball: vec4f,      // where it is, and how bright it glows
   push: vec3f,      // how fast it moves
   frame: f32,       // counts up to 1024 and starts again
@@ -464,6 +465,16 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
   return bake(p, .27 * wallTone(p, n, joint) * mix(vec3f(1), vec3f(.5, .27, .15), rust * .7), turn, puddle, vec4f(0, open, 0));
 }
 
+// The bare wall at p. Corners are dark, and so is everything close to the logo.
+fn wallSurface(p: vec3f, n: vec3f, b: Baked) -> Surface {
+  let size = scene.tank;
+  let near = vec3f(size.x * .5 - abs(p.x), min(p.y, size.y - p.y), p.z + size.z * .5) + abs(n) * 9.;
+  let open = (1. - .6 * exp(-near.x * 3.)) * (1. - .6 * exp(-near.y * 3.)) * (1. - .6 * exp(-near.z * 3.)) * b.place.y;
+  let puddle = b.tone.a * f32(n.y > .5);
+  let normal = normalize(mix(bend(n, b.turn.xyz * abs(b.turn.xyz) * 2.), n, puddle * .9));
+  return Surface(b.tone.rgb * mix(1., .45, puddle), normal, mix(.03, .5, puddle), open, b.place.z, 0.);
+}
+
 @fragment fn wallFragment(v: Wall) -> @location(0) vec4f {
   let b = baked(v.clip.xy, v.n);
   var up = Traced(vec4f(0), vec4f(0), vec4f(0));
@@ -474,16 +485,9 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
   let share = up.glow.a;
   var color = vec3f(0);
   var red = 0.;
-  // Corners are dark, and so is everything close to the logo.
-  let size = scene.tank;
-  let near = vec3f(size.x * .5 - abs(v.p.x), min(v.p.y, size.y - v.p.y), v.p.z + size.z * .5) + abs(v.n) * 9.;
-  var open = (1. - .6 * exp(-near.x * 3.)) * (1. - .6 * exp(-near.y * 3.)) * (1. - .6 * exp(-near.z * 3.));
-  open *= b.place.y;
-  let sky = b.place.z;
+  let wall = wallSurface(v.p, v.n, b);
   if (share < 1.) {
-    let puddle = b.tone.a * f32(v.n.y > .5);
-    let normal = normalize(mix(bend(v.n, b.turn.xyz * abs(b.turn.xyz) * 2.), v.n, puddle * .9));
-    let s = stained(Surface(b.tone.rgb * mix(1., .45, puddle), normal, mix(.03, .5, puddle), open, sky, 0.), stainAt(v.p, v.n, b.way), v.n, b.way);
+    let s = stained(wall, stainAt(v.p, v.n, b.way), v.n, b.way);
     color = shade(v.p, s, v.clip.xy);
     red = bloody(s);
   }
@@ -495,14 +499,14 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
     let bare = up.body.rgb / share;
     let bar = up.body.a / share;
     let p = v.p + ray * up.turn.w / share;
-    let wall = shaftAt(v.p);
-    let clean = Surface(bare, n, .03, open, 1., 0.);
-    var s = stained(clean, stainAt(v.p + ray * wall, n, b.way), n, b.way);
+    let far = shaftAt(v.p);
+    let clean = Surface(bare, n, .03, wall.open, 1., 0.);
+    var s = stained(clean, stainAt(v.p + ray * far, n, b.way), n, b.way);
     if (bar > 0.) {
-      let near = v.p + ray * clamp((up.turn.w / share - wall * (1. - bar)) / bar, 0., wall);
+      let near = v.p + ray * clamp((up.turn.w / share - far * (1. - bar)) / bar, 0., far);
       let way = vec4f(noise(near * 38.), noise(near * 38. + 5.), noise(near * 38. + 9.), noise(near * 55.));
       let on = stained(clean, stainAt(near, n, way), n, way);
-      s = Surface(mix(s.albedo, on.albedo, bar), mix(s.normal, on.normal, bar), mix(s.gloss, on.gloss, bar), open, 1., 0.);
+      s = Surface(mix(s.albedo, on.albedo, bar), mix(s.normal, on.normal, bar), mix(s.gloss, on.gloss, bar), wall.open, 1., 0.);
     }
     color = mix(color, dusk(p, s), share);
     red = mix(red, bloody(s), share);

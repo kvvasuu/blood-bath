@@ -6,7 +6,7 @@ A concrete cell, the [pmndrs](https://github.com/pmndrs) logo, and blood that po
 
 ## What Blood does
 
-The whole simulation is written in [Blood](https://blood-lang.org) and compiled to a 71 KB WebAssembly module: [`sim/bath.blood`](sim/bath.blood). It is a 3D FLIP fluid solver that runs 60 steps a second on one thread in a web worker. It moves the particles, solves the pressure, makes blood cling to the concrete, and handles every collision with the walls, the grate, the logo and the ball. With 100,000 particles a step takes 8 ms on a desktop processor from 2019.
+The whole simulation is written in [Blood](https://blood-lang.org) and compiled to a 78 KB WebAssembly module: [`sim/bath.blood`](sim/bath.blood). It is a 3D FLIP fluid solver that runs 60 steps a second on one thread in a web worker. It moves the particles, solves the pressure, makes blood cling to the concrete, throws up spray where it hits something, and handles every collision with the walls, the grate, the logo and the ball. With 100,000 particles a step takes 8 ms on a desktop processor from 2019.
 
 WebGPU only draws the result. It turns the particles into a density field and ray-marches the surface. There is no 3D engine and there are no textures or model files.
 
@@ -17,7 +17,7 @@ Phones draw the picture at half the size, and [@pmndrs/upscaler](https://github.
 | [`sim/bath.blood`](sim/bath.blood) | the fluid, in Blood |
 | [`src/bath.js`](src/bath.js) | the worker that steps it, with the settings for gravity, thickness and pouring |
 | [`src/main.js`](src/main.js) | WebGPU setup, pointer and frame loop |
-| [`src/*.wgsl`](src) | concrete, hatch, blood, ball and fog shaders |
+| [`src/*.wgsl`](src) | concrete, hatch, blood, spray, ball and fog shaders |
 
 ## Run it
 

@@ -6,6 +6,7 @@ import wasm from './bath.wasm?url'
 const VOLUME = 3.3, LEVEL = .45, SHAFT = .625, STEP = 1 / 60   // m³ of blood, how deep it may get, and the way above the ceiling
 const GRAVITY = 12, ROUNDS = 20, STIFFNESS = 12, REST = 8, FINE = 8
 const SORT = 64   // steps
+const DROPS = 4096, LANDED = 512   // drops of the spray in the air, the same as in main.js, and how many of them can land in a step
 const FLIP = .96, PULL = .5   // thicker blood: less FLIP, it is for 20,000 particles; streams that hold together better: more PULL
 const BOUNCE = .35, DRAG = { radius: .34, grip: .7 }   // how hard blood bounces off the ball, and how much of it comes along
 const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .17, speed: 2.8, delay: 1 }   // it wanders between right and left, half on the logo, half in front of it
@@ -27,7 +28,7 @@ onmessage = async ({ data }) => {
   max = data.particles
   bath = fill(new WebAssembly.Instance(compiled, {}).exports, data)
   // The page hands these buffers back as soon as it has a picture to show, and the first step waits for that.
-  const buffers = [new ArrayBuffer(max * 32), new ArrayBuffer(max * 32)]
+  const buffers = [0, 1].map(() => new ArrayBuffer((max + DROPS + LANDED) * 32))
   spare = []
   waiting = true
   postMessage({ id: bath.id, n: bath.n, cell: bath.cell, shape: bath.shape(), buffers }, buffers)
@@ -55,6 +56,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
   const [open, au, av, aw, open1, au1, av1, aw1, moved, full, density, flow] = Array.from({ length: 12 }, () => alloc(length))
   const [u, v, w] = [0, 1, 2].map(() => alloc(faces))
   const push = alloc(half), blood = alloc(half), list = alloc(blocks * 3), block = alloc(blocks * 28)
+  const shock = alloc(particles), spray = alloc(DROPS * 8), spots = alloc(LANDED * 8), wet = alloc(length)
   new Float32Array(wasm.memory.buffer, boxes, BOXES.length * 4).set(BOXES.flat())
   const [left, right] = [-1, 1].map(side => n[0] / 2 + (hatch.x + side * hatch.width) / cell[0])
   const [back, front] = [-1, 1].map(side => n[2] / 2 + (hatch.z + side * hatch.depth) / cell[2])
@@ -68,7 +70,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
   // Smaller cells smooth the flow less. This makes up for it, so blood is as thick with any number of particles.
   const flip = 1 - (1 - FLIP) * (particles / 20000 * VOLUME / volume) ** (2 / 3)
   const limit = particles & ~3
-  let count = 0, owed = 0, steps = 0, held = null
+  let count = 0, owed = 0, steps = 0, held = null, drops = 0, landed = 0
 
   const toGrid = ([x, y, z]) => [x / cell[0] + n[0] / 2, y / cell[1] + 1, z / cell[2] + n[2] / 2]
   const from = toGrid(eye)
@@ -116,11 +118,22 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
       wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, GRAVITY / cell[1], ...shaft, ...grate)
       wasm.bath_to_grid(parts, k, open1, length, au1, length, av1, length, aw1, length, u, faces, v, faces, w, faces, full, length, density, length, flow, length, blood, half, ...n)
       wasm.bath_pressure(open1, length, au1, length, av1, length, aw1, length, moved, length, density, length, flow, length, blood, half, u, faces, v, faces, w, faces, push, half, list, blocks * 3, block, blocks * 28, ...n, ROUNDS, STIFFNESS)
-      wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, ...n, flip, PULL)
+      wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, shock, particles, ...n, flip, PULL)
+      const flown = wasm.bath_fly(spray, drops * 8, spots + landed * 32, (LANDED - landed) * 8, full, length, wet, length, shape, area, thick, ...n, STEP, GRAVITY / cell[1], ...shaft)
+      landed += flown >>> 16
+      drops = wasm.bath_burst(parts, k, shock, particles, spray, DROPS * 8, flown & 65535, cell[1], 20000 / particles, STEP, steps * 1000003)
       return count
     },
+    // The particles, then the drops in the air, then those that have landed since the last time.
     copy(buffer) {
-      new Float32Array(buffer, 0, count * 8).set(new Float32Array(wasm.memory.buffer, parts, count * 8))
+      const all = { drops, landed }, to = new Float32Array(buffer)
+      let at = 0
+      for (const [from, size] of [[parts, count], [spray, drops], [spots, landed]]) {
+        to.set(new Float32Array(wasm.memory.buffer, from, size * 8), at)
+        at += size * 8
+      }
+      landed = 0
+      return all
     },
   }
 }
@@ -133,8 +146,7 @@ function tick() {
   const count = bath.step()
   const ms = performance.now() - began
   const buffer = spare.pop()
-  bath.copy(buffer)
-  postMessage({ id: bath.id, buffer, count, ms, at: performance.timeOrigin + due }, [buffer])
+  postMessage({ id: bath.id, buffer, count, ...bath.copy(buffer), ms, at: performance.timeOrigin + due }, [buffer])
   due += STEP * 1000
   timer = setTimeout(tick, Math.max(0, due - performance.now()))
 }

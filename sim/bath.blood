@@ -39,6 +39,17 @@ const WAKE: f32 = 1.6
 const RELAX: f32 = 1.6
 /// Numbers per block of the pressure solver: six neighbours and the flow, for four cells each.
 const BLOCK: u64 = 28
+/// Blood bursts into drops where its speed changes by more than this in one step, and threads of it lose some where
+/// they are faster than this. In metres per second.
+const BURST: f32 = 1.0
+const TORN: f32 = 3.0
+/// The smallest and the largest radius of these drops, in metres. Most are small.
+const SMALL: f32 = 0.002
+const LARGE: f32 = 0.014
+/// This many of them fly off together.
+const ROW: u64 = 5
+/// Numbers per drop: x, y, z, its radius, its speed along x, y and z, and one for the host.
+const DROP: u64 = 8
 
 /// Strides of a field. Cell (i, j, k) is at i + j * row + k * slab.
 @derive(Copy)
@@ -1034,8 +1045,9 @@ fn between(field: [f32], at: u64, y: f32, z: f32, g: Grid) -> simd<f32, 4> {
 /// slower blood is, the more it takes of the grid, that makes it thick and lets a pool settle. `flip` is for fast blood.
 /// Then blood holds together: `pull` draws it towards fuller cells while it flows, but only sideways to its
 /// motion, so a falling stream gets thin instead of breaking up into drops.
+/// `shock` gets how much the speed of every particle has changed, squared.
 @export("bath_to_particles") @overflow(wrap)
-pub fn to_particles(mut parts: [f32], u: [f32], v: [f32], w: [f32], full: [f32], nx: u32, ny: u32, nz: u32, flip: f32, pull: f32) {
+pub fn to_particles(mut parts: [f32], u: [f32], v: [f32], w: [f32], full: [f32], mut shock: [f32], nx: u32, ny: u32, nz: u32, flip: f32, pull: f32) {
     let g = grid(nx, ny, nz)
     let one = wide(1.0)
     let at: u64 = 0
@@ -1047,6 +1059,10 @@ pub fn to_particles(mut parts: [f32], u: [f32], v: [f32], w: [f32], full: [f32],
         let vx = gather(u, p.u, p.x, p.hy, p.hz, old.vx, keep, g)
         let vy = gather(v, p.v, p.hx, p.y, p.hz, old.vy, keep, g)
         let vz = gather(w, p.w, p.hx, p.hy, p.z, old.vz, keep, g)
+        let dx = vx - old.vx
+        let dy = vy - old.vy
+        let dz = vz - old.vz
+        put(mut shock, at / 8, dx * dx + dy * dy + dz * dz)
 
         // How full it is around them, and which way it gets fuller.
         let near_ab = two_squares(full, index(p.mid, 0), index(p.mid, 1), g.row)
@@ -1065,6 +1081,137 @@ pub fn to_particles(mut parts: [f32], u: [f32], v: [f32], w: [f32], full: [f32],
         put_speeds(mut parts[at..at + FOUR], vx + (gx - vx * along) * hold, vy + (gy - vy * along) * hold, vz + (gz - vz * along) * hold)
         at += FOUR
     }
+}
+
+// ---- spray ----
+// Drops that are too small for the grid. They feel no pressure: each of them flies on its own until it hits something.
+
+/// Lets blood burst into drops where something stops it, and where it is torn into threads. `cell` is the size of a
+/// cell in metres. The more particles there are, the smaller `share` has to be. `count` drops are there already.
+/// Returns how many there are now.
+@export("bath_burst") @overflow(wrap)
+pub fn burst(parts: [f32], shock: [f32], mut drops: [f32], count: u32, cell: f32, share: f32, dt: f32, seed: u32) -> u32 {
+    let hard = wide((BURST * BURST) / (cell * cell))
+    let torn = wide((TORN * TORN) / (cell * cell))
+    let to = count.to_u64() * DROP
+    let at: u64 = 0
+    while at + FOUR <= parts.len() {
+        let p = take(parts[at..at + FOUR])
+        let changes = load(shock, at / 8)
+        let pace = p.vx * p.vx + p.vy * p.vy + p.vz * p.vz
+        if (((changes > hard) & (p.around < wide(0.8))) | ((pace > torn) & (p.around < wide(0.25)))).any() {
+            for i in 0..4 {
+                let around = lane(p.around, i)
+                let speed = lane(pace, i).sqrt()
+                let change = lane(changes, i).sqrt()
+                let force = if around < 0.8 { std.f32.max(change * cell - BURST, 0.0) } else { 0.0 }
+                let thread = if around < 0.25 && speed * cell > TORN { 0.05 } else { 0.0 }
+                let s = seed + (at.to_u32() / 8u32 + i.to_u32()) * 32u32
+                if random(s) < (force * 0.12 + thread) * share {
+                    // They follow each other the same way, the first ones faster. That makes arcs in the air and rows on the walls.
+                    let turn = random(s + 1u32) * 6.2831853
+                    let up = random(s + 2u32) * 2.0 - 1.0
+                    let flat = (1.0 - up * up).sqrt()
+                    let hard = random(s + 3u32)
+                    let kick = if force > 0.0 { (speed + change) * (0.08 + 0.7 * hard * hard) } else { 0.0 }
+                    let slower = if force > 0.0 { 0.45 } else { 0.08 }
+                    for n in 0..ROW {
+                        if to + DROP > drops.len() { break }
+                        let r = s + n.to_u32() * 5u32 + 4u32
+                        let part = 1.0 - slower * random(r)
+                        let stray = 0.6 / cell
+                        let vx = (lane(p.vx, i) + flat * std.f32.cos(turn) * kick) * part + (random(r + 1u32) - 0.5) * stray
+                        let vy = (lane(p.vy, i) + up * kick) * part + (random(r + 2u32) - 0.5) * stray
+                        let vz = (lane(p.vz, i) + flat * std.f32.sin(turn) * kick) * part + (random(r + 3u32) - 0.5) * stray
+                        let big = random(r + 4u32)
+                        let ago = random(r + 1u32) * dt
+                        drops[to] = lane(p.x, i) + vx * ago
+                        drops[to + 1] = lane(p.y, i) + vy * ago
+                        drops[to + 2] = lane(p.z, i) + vz * ago
+                        drops[to + 3] = SMALL + (LARGE - SMALL) * big * big * big
+                        drops[to + 4] = vx
+                        drops[to + 5] = vy
+                        drops[to + 6] = vz
+                        drops[to + 7] = 0.0
+                        to += DROP
+                    }
+                }
+            }
+        }
+        at += FOUR
+    }
+    (to / DROP).to_u32()
+}
+
+/// Moves the drops. One that hits a wall, the floor, the ceiling or the logo goes to `spots` as it was when it got
+/// there. One that falls into blood, or reaches the glass or the walls of the shaft, is gone. So is one that lands where blood
+/// has been in the last minute, nobody would see it there. `wet` keeps track of that.
+/// Returns how many are left, and 65536 for every spot.
+@export("bath_fly") @overflow(wrap)
+pub fn fly(mut drops: [f32], mut spots: [f32], full: [f32], mut wet: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, roof: f32, left: f32, right: f32, back: f32, front: f32) -> u32 {
+    let g = grid(nx, ny, nz)
+    let side = g.nx.to_f32() - 1.0
+    let glass = g.nz.to_f32() - 1.0
+    let top = g.ny.to_f32() - 1.0
+    let cell: u64 = 0
+    while cell + 4 <= wet.len() {
+        put(mut wet, cell, std.simd.f32x4.max(load(wet, cell) * wide(0.9997), load(full, cell)))
+        cell += 4
+    }
+    let kept: u64 = 0
+    let landed: u64 = 0
+    let at: u64 = 0
+    while at + DROP <= drops.len() {
+        let vx = drops[at + 4]
+        let vy = drops[at + 5]
+        let vz = drops[at + 6]
+        let x = drops[at] + vx * dt
+        let y = drops[at + 1] + vy * dt
+        let z = drops[at + 2] + vz * dt
+        // How long ago it hit something. If that is more than one thing, the first of them counts.
+        let ago: f32 = -1.0
+        if x < 1.0 { ago = (x - 1.0) / vx }
+        if x > side { ago = (x - side) / vx }
+        if y < 1.0 { ago = std.f32.max(ago, (y - 1.0) / vy) }
+        if z < 1.0 { ago = std.f32.max(ago, (z - 1.0) / vz) }
+        let gone = z > glass || y > top
+        if y > roof && (x < left || x > right || z < back || z > front) {
+            if y - vy * dt > roof { gone = true } else { ago = std.f32.max(ago, (y - roof) / vy) }
+        }
+        if !gone && ago < 0.0 {
+            if (z - g.nz.to_f32() * 0.5).abs() < half + 0.5 {
+                let near = nearest(shape, half, wide(x), wide(y), wide(z), g)
+                let d = lane(near.d, 0)
+                let into = lane(near.x, 0) * vx + lane(near.y, 0) * vy + lane(near.z, 0) * vz
+                if d < 0.0 { ago = std.f32.min(d / std.f32.min(into, -1.0), dt) }
+            }
+        }
+        if !gone {
+            let i = clamp(x, 1.0, side - 0.01).to_u64()
+            let j = std.f32.max(y, 1.0).to_u64()
+            let k = clamp(z, 1.0, glass - 0.01).to_u64()
+            let here = i + j * g.row + k * g.slab
+            gone = if ago < 0.0 { full[here] > 0.7 } else { wet[here] > 0.5 }
+        }
+        if !gone && ago < 0.0 {
+            drops[kept] = x
+            drops[kept + 1] = y
+            drops[kept + 2] = z
+            drops[kept + 3] = drops[at + 3]
+            drops[kept + 4] = vx
+            drops[kept + 5] = vy - gravity * dt
+            drops[kept + 6] = vz
+            kept += DROP
+        } else if !gone && landed + DROP <= spots.len() {
+            spots[landed] = x - vx * ago
+            spots[landed + 1] = y - vy * ago
+            spots[landed + 2] = z - vz * ago
+            for i in 3..7 { spots[landed + i] = drops[at + i] }
+            landed += DROP
+        }
+        at += DROP
+    }
+    (kept / DROP + landed / DROP * 65536).to_u32()
 }
 
 /// Names every export, which keeps them all in the module. The host never calls it.
@@ -1091,7 +1238,9 @@ pub fn root(flag: u32) -> u32 {
     pour(mut parts, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
     move_particles(mut parts, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     to_grid(parts, open, au, av, aw, mut u, mut v, mut w, mut full, mut more, mut flow, mut blood, 0u32, 0u32, 0u32)
-    to_particles(mut parts, u, v, w, full, 0u32, 0u32, 0u32, 0.0, 0.0)
+    to_particles(mut parts, u, v, w, full, mut more, 0u32, 0u32, 0u32, 0.0, 0.0)
+    burst(parts, more, mut flow, 0u32, 1.0, 0.0, 0.0, 0u32)
+    fly(mut more, mut flow, full, mut blood, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     ball(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     stir(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
     block(open, au, av, aw, mut u, mut v, mut w, mut full, mut more, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)

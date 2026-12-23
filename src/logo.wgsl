@@ -99,6 +99,29 @@ fn openAt(p: vec3f, n: vec3f) -> vec2f {
   return bake(p, albedo, vec4f(n * .5 + .5, kind(vec3f(0))), 0., vec4f(p.z, openAt(p, n), f32(seen)));
 }
 
+// What a pixel shows of the bare concrete, and how much blood has been there.
+struct Bare { p: vec3f, n: vec3f, surface: Surface, way: vec4f, stain: f32 }
+fn bareLogo(pixel: vec2f) -> Bare {
+  let b = baked(pixel, vec3f(0));
+  let start = glass(pixel);
+  let p = start + (start - scene.eye) * (b.place.x - start.z) / (start.z - scene.eye.z);
+  let n = normalize(b.turn.xyz);
+  // Its lower parts still get some light from the hatch by way of the walls.
+  let surface = Surface(b.tone.rgb, n, .03, b.place.y, mix(.35, 1., b.place.z), 0.);
+  return Bare(p, n, surface, b.way, stainAt(p - n * min(boxes(p), 0.), n, b.way));
+}
+// The logo or a wall, whatever is there.
+fn bareAt(pixel: vec2f) -> Bare {
+  let code = i32(round(textureLoad(bakedTurn, vec2i(pixel), 0).a * 8. - 4.));      // see `kind`
+  if (code == 0) { return bareLogo(pixel); }
+  let n = select(vec3f(0), vec3f(sign(f32(code))), vec3(abs(code)) == vec3(1, 2, 3));
+  let b = baked(pixel, n);
+  let ray = glass(pixel) - scene.eye;
+  let wall = vec3f(0, scene.tank.y * .5, 0) - n * scene.tank * .5;
+  let p = scene.eye + ray * dot(n, wall - scene.eye) / dot(n, ray);
+  return Bare(p, n, wallSurface(p, n, b), b.way, stainAt(p, n, b.way));
+}
+
 struct Cut {
   @location(0) color: vec4f,
   @builtin(frag_depth) depth: f32,
@@ -107,14 +130,10 @@ struct Cut {
 @fragment fn logoFragment(@builtin(position) pixel: vec4f) -> Cut {
   let place = textureLoad(bakedPlace, vec2i(pixel.xy), 0);
   if (place.w == 0.) { discard; }
-  let b = baked(pixel.xy, vec3f(0));
-  let start = glass(pixel.xy);
-  let p = start + (start - scene.eye) * (place.x - start.z) / (start.z - scene.eye.z);
-  let n = normalize(b.turn.xyz);
-  // Its lower parts still get some light from the hatch by way of the walls.
-  let s = stained(Surface(b.tone.rgb, n, .03, place.y, mix(.35, 1., place.z), 0.), stainAt(p - n * min(boxes(p), 0.), n, b.way), n, b.way);
-  let clip = scene.viewProj * vec4f(p, 1);
-  return Cut(develop(air(shade(p, s, pixel.xy), p, bloody(s)), p, pixel.xy), clip.z / clip.w, u32(place.w));
+  let bare = bareLogo(pixel.xy);
+  let s = stained(bare.surface, bare.stain, bare.n, bare.way);
+  let clip = scene.viewProj * vec4f(bare.p, 1);
+  return Cut(develop(air(shade(bare.p, s, pixel.xy), bare.p, bloody(s)), bare.p, pixel.xy), clip.z / clip.w, u32(place.w));
 }
 
 // The boxes themselves say which pixels to work out, one strip of triangles each. The picture needs a pixel more at the
