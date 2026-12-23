@@ -22,14 +22,19 @@ const SKIN: f32 = 0.06
 /// Blood within a cell of the letter is drawn to it, by this part of gravity, and slowed down a little.
 const ADHESION: f32 = 0.47
 const FRICTION: f32 = 2.5
-/// Next to the letter, blood slower than about this, in cells per second, is held back until it rests.
-const STICK: f32 = 1.0
-/// Blood slower than about this, in cells per second, stops flowing. Real blood does that too, and a pool gets still.
-const YIELD: f32 = 0.6
+/// Next to the letter, blood slower than what it gains by falling for this long, in seconds, is held back until it rests.
+const STICK: f32 = 0.0104
+/// Blood slower than what it gains in this time stops flowing. Real blood does that too, and a pool gets still.
+const YIELD: f32 = 0.00625
 /// Particles stay this far off the walls and the floor. Right on them the flow is 0 and would never lift them.
 const GAP: f32 = 0.08
 /// How dense a solid cell looks to blood nearby: walls hold it a little.
 const WET: f32 = 0.35
+/// The bar across the others: how far above their middle it lies and how thick it is, both as a part of their radius.
+const ABOVE: f32 = 1.15
+const THIN: f32 = 0.8
+/// How far below the bars the blood stays parted, in gaps between them.
+const WAKE: f32 = 1.6
 /// Over-relaxation of the pressure solver. A pool a few cells deep settles fastest with about this.
 const RELAX: f32 = 1.6
 /// Numbers per block of the pressure solver: six neighbours and the flow, for four cells each.
@@ -314,18 +319,43 @@ fn free(shape: [f32], half: f32, x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f
     sum / 27.0
 }
 
-/// Cells with less room than this take no part in the flow.
-const SOLID: f32 = 0.05
+/// Cells with less room than this take no part in the flow. Blood trembles in cells that are almost closed.
+const SOLID: f32 = 0.15
 
 @inline(always)
 fn solid(open: f32) -> bool { open <= SOLID }
 
+/// The grate in the shaft: bars along z at the height `y`, one in the middle of every `gap` counted from `middle`,
+/// and one across them at `z`. `bar` is their radius.
+@derive(Copy)
+struct Grate { y: f32, bar: f32, gap: f32, middle: f32, z: f32 }
+
+/// How far x is from the nearest bar.
+@inline(always) @overflow(wrap)
+fn aside(x: f32, grate: Grate) -> f32 {
+    let off = (x - grate.middle) / grate.gap
+    (off - off.floor() - 0.5) * grate.gap
+}
+
+/// How much of a cell or a face with its middle at (x, y, z) the grate leaves free.
+@overflow(wrap)
+fn past(x: f32, y: f32, z: f32, grate: Grate) -> f32 {
+    let dx = aside(x, grate)
+    let dy = y - grate.y
+    let up = dy - grate.bar * ABOVE
+    let dz = z - grate.z
+    let long = (dx * dx + dy * dy).sqrt() - grate.bar
+    let across = (up * up + dz * dz).sqrt() - grate.bar * THIN
+    clamp(std.f32.min(long, across) + 0.5, 0.0, 1.0)
+}
+
 /// Works out what is open: the part of every cell, and of the faces on its lower sides, that is neither
-/// wall nor letter. Faces buried in the letter stay open a crack, so blood beside them can slide. No more
+/// wall nor letter nor grate. Faces buried in the letter stay open a crack, so blood beside them can slide. No more
 /// than that: there is no pressure behind them to push back, and the letter would suck the blood in.
 @export("bath_open") @overflow(wrap)
-pub fn openings(shape: [f32], half: f32, mut open: [f32], mut au: [f32], mut av: [f32], mut aw: [f32], nx: u32, ny: u32, nz: u32, roof: f32, left: f32, right: f32, back: f32, front: f32) {
+pub fn openings(shape: [f32], half: f32, mut open: [f32], mut au: [f32], mut av: [f32], mut aw: [f32], nx: u32, ny: u32, nz: u32, roof: f32, left: f32, right: f32, back: f32, front: f32, bar_y: f32, bar: f32, gap: f32, middle: f32) {
     let g = grid(nx, ny, nz)
+    let grate = Grate { y: bar_y, bar: bar, gap: gap, middle: middle, z: (back + front) * 0.5 }
     for k in 0..g.nz {
         for j in 0..g.ny {
             for i in 0..g.nx {
@@ -335,7 +365,7 @@ pub fn openings(shape: [f32], half: f32, mut open: [f32], mut au: [f32], mut av:
                 let wall = i == 0 || j == 0 || k == 0 || i + 1 == g.nx || j + 1 == g.ny || k + 1 == g.nz
                 let ceiling = y > roof && (x < left || x > right || z < back || z > front)
                 let at = i + j * g.row + k * g.slab
-                open[at] = if wall || ceiling { 0.0 } else { std.f32.max(free(shape, half, x, y, z, 1.0, 1.0, 1.0, g), 0.001) }
+                open[at] = if wall || ceiling { 0.0 } else { std.f32.max(free(shape, half, x, y, z, 1.0, 1.0, 1.0, g) * past(x, y, z, grate), 0.001) }
             }
         }
     }
@@ -347,10 +377,19 @@ pub fn openings(shape: [f32], half: f32, mut open: [f32], mut au: [f32], mut av:
             let x = (at % g.row).to_f32()
             let y = (at / g.row % g.ny).to_f32()
             let z = (at / g.slab).to_f32()
-            if open[at - 1] > 0.0 { au[at] = if solid(open[at]) || solid(open[at - 1]) { 0.001 } else { std.f32.max(free(shape, half, x, y + 0.5, z + 0.5, 0.0, 1.0, 1.0, g), 0.001) } }
-            if open[at - g.row] > 0.0 { av[at] = if solid(open[at]) || solid(open[at - g.row]) { 0.001 } else { std.f32.max(free(shape, half, x + 0.5, y, z + 0.5, 1.0, 0.0, 1.0, g), 0.001) } }
-            if open[at - g.slab] > 0.0 { aw[at] = if solid(open[at]) || solid(open[at - g.slab]) { 0.001 } else { std.f32.max(free(shape, half, x + 0.5, y + 0.5, z, 1.0, 1.0, 0.0, g), 0.001) } }
+            if open[at - 1] > 0.0 { au[at] = if solid(open[at]) || solid(open[at - 1]) { 0.001 } else { std.f32.max(free(shape, half, x, y + 0.5, z + 0.5, 0.0, 1.0, 1.0, g) * past(x, y + 0.5, z + 0.5, grate), 0.001) } }
+            if open[at - g.row] > 0.0 { av[at] = if solid(open[at]) || solid(open[at - g.row]) { 0.001 } else { std.f32.max(free(shape, half, x + 0.5, y, z + 0.5, 1.0, 0.0, 1.0, g) * past(x + 0.5, y, z + 0.5, grate), 0.001) } }
+            if open[at - g.slab] > 0.0 { aw[at] = if solid(open[at]) || solid(open[at - g.slab]) { 0.001 } else { std.f32.max(free(shape, half, x + 0.5, y + 0.5, z, 1.0, 1.0, 0.0, g) * past(x + 0.5, y + 0.5, z, grate), 0.001) } }
         }
+    }
+    // Falling blood does not close up right behind a bar. Pressure would pull it together there, so the cells below
+    // the bars take no part in it, just like air.
+    for at in 0..g.len {
+        let x = (at % g.row).to_f32() + 0.5
+        let y = (at / g.row % g.ny).to_f32() + 0.5
+        let z = (at / g.slab).to_f32() + 0.5
+        let below = y < bar_y && y > bar_y - gap * WAKE && x > left && x < right && z > back && z < front
+        if below && aside(x, grate).abs() < std.f32.max(bar, 0.5) { open[at] = std.f32.min(open[at], SOLID) }
     }
 }
 
@@ -526,9 +565,29 @@ fn cell_of(parts: [f32], i: u64, g: Grid) -> u64 {
     parts[b].to_u32().to_u64() + parts[b + 4].to_u32().to_u64() * g.row + parts[b + 8].to_u32().to_u64() * g.slab
 }
 
-/// Motion, gravity, and collisions with the walls, the grate and the letter. Gravity only counts from the next
-/// step on, when the pressure has had its say. Otherwise a pool would drop a little and bounce back all the time. The bars of the grate run
-/// along z at the height `bar_y`, one in the middle of every `gap` counted from `middle`.
+/// Four particles on their way past a bar, seen along the bar: from (x, y) by (dx, dy), measured from its middle.
+/// `t` is the part of the way until they hit it, and (nx, ny) points away from the bar there.
+@derive(Copy)
+struct Strike { hit: simd<bool, 4>, t: simd<f32, 4>, nx: simd<f32, 4>, ny: simd<f32, 4> }
+
+@inline(always)
+fn strike(x: simd<f32, 4>, y: simd<f32, 4>, dx: simd<f32, 4>, dy: simd<f32, 4>, radius: f32) -> Strike {
+    let zero = wide(0.0)
+    let a = dx * dx + dy * dy + wide(0.000001)
+    let b = x * dx + y * dy
+    let c = x * x + y * y - wide(radius * radius)
+    let root = b * b - a * c
+    let t = std.simd.f32x4.max((zero - b - std.simd.f32x4.sqrt(std.simd.f32x4.max(root, zero))) / a, zero)
+    // Either it flies into the bar, or it is in there already.
+    let hit = (c < zero) | ((root > zero) & (b < zero) & (t < wide(1.0)))
+    let nx = x + dx * t
+    let ny = y + dy * t
+    let length = std.simd.f32x4.sqrt(nx * nx + ny * ny) + wide(0.00001)
+    Strike { hit: hit, t: t, nx: nx / length, ny: ny / length }
+}
+
+/// Motion, gravity, and collisions with the walls, the grate (see `Grate`) and the letter. Gravity only counts from
+/// the next step on, when the pressure has had its say. Otherwise a pool would drop a little and bounce back all the time.
 /// Where the tank is full, every particle has its own height to rest at within the lowest cell. If they all
 /// lay right on the floor, where the flow is 0, nothing would lift them and the pool would sink into itself.
 @export("bath_move") @overflow(wrap)
@@ -539,11 +598,14 @@ pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u3
     let lo = wide(1.0 + GAP)
     let top = wide(g.ny.to_f32() - 1.0 - GAP)
     let ceiling = wide(roof)
+    let cross = (back + front) * 0.5
+    let slow = wide((gravity * YIELD) * (gravity * YIELD))
+    let held = wide((gravity * STICK) * (gravity * STICK))
     let at: u64 = 0
     while at + FOUR <= parts.len() {
         let p = take(parts[at..at + FOUR])
         let pace = p.vx * p.vx + p.vy * p.vy + p.vz * p.vz
-        let go = wide(dt) * pace / (pace + wide(YIELD * YIELD))
+        let go = wide(dt) * pace / (pace + slow)
         let ground = lo + p.own * p.around * wide(0.85)
         let vx = p.vx
         let vy = p.vy - wide(gravity * dt)
@@ -566,18 +628,26 @@ pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u3
         x = within(x, lx, hx)
         z = within(z, lz, hz)
 
-        let by = y - wide(bar_y)
-        if (by * by < wide(bar * bar)).any() {
-            let off = (x - wide(middle)) * wide(1.0 / gap) + wide(64.0)
+        // Blood falls so fast here that it could jump over half a bar in one step, so the whole way counts.
+        if ((p.y > wide(bar_y - bar)) & (y < wide(bar_y + bar * 2.0))).any() {
+            let across = strike(p.z - wide(cross), p.y - wide(bar_y + bar * ABOVE), z - p.z, y - p.y, bar * THIN)
+            let into = pick(across.hit, std.simd.f32x4.min(vz * across.nx + vy * across.ny, zero), zero)
+            vz = vz - across.nx * into
+            vy = vy - across.ny * into
+            // The rest of the way goes along the bar's surface.
+            let slide = go * (one - across.t)
+            z = within(pick(across.hit, wide(cross) + across.nx * wide(bar * THIN) + vz * slide, z), lz, hz)
+            y = pick(across.hit, wide(bar_y + bar * ABOVE) + across.ny * wide(bar * THIN) + vy * slide, y)
+
+            let off = (p.x - wide(middle)) * wide(1.0 / gap) + wide(64.0)
             let bx = (off - floor(off) - wide(0.5)) * wide(gap)
-            let square = bx * bx + by * by + wide(0.00001)
-            let hit = square < wide(bar * bar)
-            let out = pick(hit, wide(bar) / std.simd.f32x4.sqrt(square) - one, zero)
-            x = within(x + bx * out, lx, hx)
-            y = y + by * out
-            let into = pick(hit, std.simd.f32x4.min((vx * bx + vy * by) / square, zero), zero)
-            vx = vx - bx * into
-            vy = vy - by * into
+            let long = strike(bx, p.y - wide(bar_y), x - p.x, y - p.y, bar)
+            let push = pick(long.hit, std.simd.f32x4.min(vx * long.nx + vy * long.ny, zero), zero)
+            vx = vx - long.nx * push
+            vy = vy - long.ny * push
+            let rest = go * (one - long.t)
+            x = within(pick(long.hit, p.x - bx + long.nx * wide(bar) + vx * rest, x), lx, hx)
+            y = pick(long.hit, wide(bar_y) + long.ny * wide(bar) + vy * rest, y)
         }
 
         // Most blood is nowhere near the letter: look along z first, that is cheap.
@@ -587,7 +657,7 @@ pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u3
             if (close.d < one).any() {
                 let w = std.simd.f32x4.max(one - std.simd.f32x4.max(close.d, zero), zero)
                 let keep = one - wide(FRICTION * dt) * w
-                let stop = w * wide(STICK * STICK) / (pace + wide(STICK * STICK))
+                let stop = w * held / (pace + held)
                 // Only a film clings. In a pool the pull would squeeze the blood against the letter and make it tremble.
                 let cling = wide(ADHESION * gravity * dt) * w * (one - p.around)
                 vx = (vx - p.vx * stop) * keep - close.x * cling
@@ -977,7 +1047,7 @@ fn between(field: [f32], at: u64, y: f32, z: f32, g: Grid) -> simd<f32, 4> {
 }
 
 /// Gives the particles their new velocity: mostly the change on the grid, a little of the grid itself. The
-/// slower blood is, the more it takes of the grid, that makes it thick and lets a pool settle.
+/// slower blood is, the more it takes of the grid, that makes it thick and lets a pool settle. `flip` is for fast blood.
 /// Then blood holds together: `pull` draws it towards fuller cells while it flows, but only sideways to its
 /// motion, so a falling stream gets thin instead of breaking up into drops.
 @export("bath_to_particles") @overflow(wrap)
@@ -989,7 +1059,7 @@ pub fn to_particles(mut parts: [f32], u: [f32], v: [f32], w: [f32], full: [f32],
         let old = take(parts[at..at + FOUR])
         let p = places(old, g)
         let fast = std.simd.f32x4.min((old.vx * old.vx + old.vy * old.vy + old.vz * old.vz) * wide(1.0 / 150.0), one)
-        let keep = wide(flip * 0.92) + wide(flip * 0.08) * fast
+        let keep = one - wide(1.0 - flip) * (wide(3.0) - wide(2.0) * fast)
         let vx = gather(u, p.u, p.x, p.hy, p.hz, old.vx, keep, g)
         let vy = gather(v, p.v, p.hx, p.y, p.hz, old.vy, keep, g)
         let vz = gather(w, p.w, p.hx, p.hy, p.z, old.vz, keep, g)
@@ -1033,7 +1103,7 @@ pub fn root(flag: u32) -> u32 {
     let flow: [f32; 1] = [0.0]
     let blood: [f32; 1] = [0.0]
     letter(parts, list, mut shape, 0u32, 0u32, 1.0, 1.0)
-    openings(shape, 0.0, mut open, mut au, mut av, mut aw, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0)
+    openings(shape, 0.0, mut open, mut au, mut av, mut aw, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     pour(mut parts, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
     move_particles(mut parts, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     to_grid(parts, open, au, av, aw, mut u, mut v, mut w, mut full, mut more, mut flow, mut blood, 0u32, 0u32, 0u32)

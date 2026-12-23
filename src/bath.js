@@ -6,7 +6,7 @@ import wasm from './bath.wasm?url'
 const VOLUME = 4.88, LEVEL = .8, SHAFT = .625, STEP = 1 / 60   // m³ of blood, how deep it may get, and the way above the ceiling
 const GRAVITY = 12, ROUNDS = 20, STIFFNESS = 12, REST = 8, FINE = 8
 const SORT = 64   // steps
-const FLIP = .96, PULL = .5   // thicker blood: less FLIP; streams that hold together better: more PULL
+const FLIP = .96, PULL = .5   // thicker blood: less FLIP, it is for 20,000 particles; streams that hold together better: more PULL
 const BOUNCE = .35, DRAG = { radius: .34, grip: .7 }   // how hard blood bounces off the ball, and how much of it comes along
 const POUR = { right: .6, left: -.8, pace: .6, z: .3, radius: .17, speed: 2.8, delay: 2 }   // it wanders between right and left, half on the letter, half in front of it
 
@@ -61,9 +61,11 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
   const grate = [roof + bars.rise / cell[1], bars.radius * 1.3 / cell[0], bars.gap / cell[0], n[0] / 2 + hatch.x / cell[0]]
   const thick = DEPTH / 2 / cell[2]
   wasm.bath_letter(xy, XY.length, loops, LOOPS.length, shape, area, n[0], n[1], cell[0], cell[1])
-  wasm.bath_open(shape, area, thick, open, length, au, length, av, length, aw, length, ...n, ...shaft)
+  wasm.bath_open(shape, area, thick, open, length, au, length, av, length, aw, length, ...n, ...shaft, ...grate)
 
   const speed = POUR.speed / cell[1]
+  // Smaller cells smooth the flow less. This makes up for it, so blood is as thick with any number of particles.
+  const flip = 1 - (1 - FLIP) * (particles / 20000) ** (2 / 3)
   // A narrow cell needs less blood to reach the same level.
   const limit = Math.min(particles, Math.round(LEVEL / cell[1] * (n[0] - 2) * (n[2] - 2) * REST)) & ~3
   let count = 0, owed = 0, steps = 0, held = null
@@ -114,7 +116,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
       wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, GRAVITY / cell[1], ...shaft, ...grate)
       wasm.bath_to_grid(parts, k, open1, length, au1, length, av1, length, aw1, length, u, faces, v, faces, w, faces, full, length, density, length, flow, length, blood, half, ...n)
       wasm.bath_pressure(open1, length, au1, length, av1, length, aw1, length, moved, length, density, length, flow, length, blood, half, u, faces, v, faces, w, faces, push, half, list, blocks * 3, block, blocks * 28, ...n, ROUNDS, STIFFNESS)
-      wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, ...n, FLIP, PULL)
+      wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, ...n, flip, PULL)
       return count
     },
     copy(buffer) {

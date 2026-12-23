@@ -244,7 +244,7 @@ struct Screen {
   @builtin(position) clip: vec4f,
   @location(0) at: vec2f,
 }
-@vertex fn screenVertex(@builtin(vertex_index) i: u32) -> Screen {
+@vertex fn bloodVertex(@builtin(vertex_index) i: u32) -> Screen {
   let at = vec2f(f32(i & 1), f32(i >> 1)) * 4. - 1.;
   return Screen(vec4f(at, 0, 1), at);
 }
@@ -265,7 +265,8 @@ fn sight(at: vec2f, wider: f32) -> Sight {
   var far = min(wall.x, min(wall.y, wall.z));
   let roof = select(99., wall.y, ray.y > 0.);
   let h = (start + ray * roof).xz - scene.hatch;
-  if (far == roof && all(abs(h) < HATCH + wider)) {
+  // Its front edge is round and broken off, so the view gets in a little earlier there.
+  if (far == roof && all(abs(h - vec2f(0, .04)) < HATCH + vec2f(0, .04) + wider)) {
     let side = (sign(ray.xz) * (HATCH + wider) - h) / ray.xz;
     far = roof + min(side.x, side.y);
   }
@@ -295,6 +296,53 @@ fn reachAt(pixel: vec2f) -> f32 {
   return t;
 }
 
+// Where the view meets the surface of the blood, from the distance `first` on, and how much of the pixel that is.
+fn meet(start: vec3f, ray: vec3f, first: f32, far: f32) -> vec2f {
+  let voxel = scene.cell.x / 4.;
+  var t = first;
+  var near = t;
+  var here = density(start + ray * t);
+  if (here >= LEVEL) { return vec2f(t, 1); }
+  var closest = vec2f(t, here);
+  for (var i = 0; i < 100; i++) {
+    near = t;
+    t = min(t + voxel * 1.5, far);
+    let at = start + ray * t;
+    here = density(at);
+    if (here > closest.y) { closest = vec2f(t, here); }
+    if (here >= LEVEL || t >= far || (abs(at.z) < LETTER_DEPTH && toLetter(at) < -voxel)) { break; }
+  }
+  if (closest.y < LEVEL * .8) { return vec2f(far, 0); }
+  let missed = here < LEVEL;
+  if (missed) {
+    var beside = voxel * .75;
+    for (var i = 0; i < 5; i++) {
+      let a = density(start + ray * (closest.x - beside));
+      let b = density(start + ray * (closest.x + beside));
+      if (a > closest.y) { closest = vec2f(closest.x - beside, a); }
+      if (b > closest.y) { closest = vec2f(closest.x + beside, b); }
+      beside *= .5;
+    }
+    t = closest.x;
+  } else {
+    for (var i = 0; i < 4; i++) {
+      let middle = (near + t) * .5;
+      if (density(start + ray * middle) < LEVEL) { near = middle; } else { t = middle; }
+    }
+  }
+  // The last bit of the way on the round surface.
+  here = rounded(start + ray * t);
+  if (!missed) {
+    let rise = (density(start + ray * (t + voxel * .5)) - density(start + ray * (t - voxel * .5))) / voxel;
+    t += clamp((LEVEL - here) / max(rise, .01), -voxel, voxel);
+    here = rounded(start + ray * (t + voxel * .5));
+  }
+  // A view that just misses it still counts for a part within a pixel of the surface, that keeps edges smooth.
+  let pixel = scene.tank.y / scene.pixels * (scene.eye.z - (start + ray * t).z) / (scene.eye.z - scene.tank.z * .5);
+  let steep = length(slope(start + ray * t, voxel * .5)) / voxel;
+  return vec2f(t, 1. - max(LEVEL - here, 0.) / (steep * pixel + 1e-5));
+}
+
 struct Lit {
   @location(0) color: vec4f,
   @builtin(frag_depth) depth: f32,
@@ -310,52 +358,19 @@ struct Lit {
   let roof = way.roof;
 
   let voxel = scene.cell.x / 4.;
-  var near = t;
-  var here = density(start + ray * t);
-  var cover = 1.;
-  let contact = here * f32(t == 0.);
-  if (here < LEVEL) {
-    var closest = vec2f(t, here);
-    for (var i = 0; i < 100; i++) {
-      near = t;
-      t = min(t + voxel * 1.5, far);
-      let at = start + ray * t;
-      here = density(at);
-      if (here > closest.y) { closest = vec2f(t, here); }
-      if (here >= LEVEL || t >= far || (abs(at.z) < LETTER_DEPTH && toLetter(at) < -voxel)) { break; }
+  let contact = density(start + ray * t) * f32(t == 0.);
+  // A view that only grazes a drop goes on to what lies behind it.
+  var cover = 0.;
+  var next = t;
+  for (var i = 0; i < 2 && next < far && cover < 1.; i++) {
+    let hit = meet(start, ray, next, far);
+    if (hit.y > cover) {
+      t = hit.x;
+      cover = hit.y;
     }
-    if (closest.y < LEVEL * .8) { discard; }
-    let missed = here < LEVEL;
-    if (missed) {
-      var beside = voxel * .75;
-      for (var i = 0; i < 5; i++) {
-        let a = density(start + ray * (closest.x - beside));
-        let b = density(start + ray * (closest.x + beside));
-        if (a > closest.y) { closest = vec2f(closest.x - beside, a); }
-        if (b > closest.y) { closest = vec2f(closest.x + beside, b); }
-        beside *= .5;
-      }
-      t = closest.x;
-    } else {
-      for (var i = 0; i < 4; i++) {
-        let middle = (near + t) * .5;
-        if (density(start + ray * middle) < LEVEL) { near = middle; } else { t = middle; }
-      }
-    }
-    // The last bit of the way on the round surface.
-    here = rounded(start + ray * t);
-    if (!missed) {
-      let rise = (density(start + ray * (t + voxel * .5)) - density(start + ray * (t - voxel * .5))) / voxel;
-      t += clamp((LEVEL - here) / max(rise, .01), -voxel, voxel);
-      here = rounded(start + ray * (t + voxel * .5));
-    }
-    // A view that just misses it still counts for a part within a pixel of the surface, that keeps edges smooth.
-    let pixel = scene.tank.y / scene.pixels * (scene.eye.z - (start + ray * t).z) / (scene.eye.z - half.z);
-    let steep = length(slope(start + ray * t, voxel * .5)) / voxel;
-    cover = 1. - max(LEVEL - here, 0.) / (steep * pixel + 1e-5);
-    if (cover <= .02) { discard; }
+    next = hit.x + voxel * 3.;
   }
-  if (t > roof) { cover *= 1. - barred(start + ray * roof, ray, t - roof); }
+  if (t > roof) { cover *= (1. - barred(start + ray * roof, ray, t - roof)) * textureLoad(hatchGlow, vec2i(v.clip.xy), 0).a; }
   if (cover <= .02) { discard; }
   let p = start + ray * t;
 
@@ -373,14 +388,22 @@ struct Lit {
   let deep = depthAlong(p, normalize(ray - n));
   let albedo = mix(vec3f(.04, .0005, .0003), vec3f(.06, .0008, .0004), exp(-deep * 15.));
   var color = shade(p, Surface(albedo, n, 0., 1., .045), v.clip.xy);
-  let q = sunSpace(p + scene.sun * .22);
-  let lit = beam(p) * textureSampleCompareLevel(shadowMap, shadowSampler, q.xy, q.z);
+  var lit = beam(p);
+  if (lit > 0.) {
+    let q = sunSpace(p + scene.sun * .22);
+    var open = 0.;
+    for (var i = 0; i < 12; i++) {
+      let at = q.xy + spiral(i, 12, 6.2832 * grain(v.clip.xy)) * HEXAGON * scene.radius;
+      open += textureSampleCompareLevel(shadowMap, shadowSampler, at, q.z);
+    }
+    lit *= open / 12.;
+  }
   color += LAMP * SHAFT * scene.lamp * lit * vec3f(.014, .0001, .0001) * exp(-depthAlong(p, scene.sun) * 16.);
 
   // Behind the glass we look into it: light from above gets a little way down.
   color += vec3f(.032, .0005, .0004) * scene.lamp * flat * (.3 + exp(-depthAlong(p + vec3f(0, 0, -.05), vec3f(0, 1, 0)) * 14.));
 
-  color += glow(p, ray, v.clip.xy);
+  color += glow(p, ray);
 
   let bounce = reflect(ray, n);
   let calm = smoothstep(.7, .97, n.y);

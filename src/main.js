@@ -3,14 +3,16 @@ import sceneCode from './scene.wgsl?raw'
 import bloodCode from './blood.wgsl?raw'
 import ballCode from './ball.wgsl?raw'
 import fogCode from './fog.wgsl?raw'
+import hatchCode from './hatch.wgsl?raw'
 
 // The glass is the screen: the cell takes its proportions and the camera looks straight at the back wall.
 const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2, SHAFT = .625   // metres, the shaft is the same as in bath.js
 const EYE_DISTANCE = 3.4
 const HATCH = [1.15, .62], BARS = { gap: .29, radius: .034, rise: .13 }   // the same as in scene.wgsl
-const MAX_PARTICLES = 40000, FINER = 4   // voxels of the surface per cell of the simulation
+const MAX_PARTICLES = 100000, FINER = 4   // voxels of the surface per cell of the simulation
 const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
 const SAMPLES = 4
+const HATCH_SAMPLES = 128   // for every pixel of the hatch, two in a frame
 const FOG = [96, 48], WIND = .08   // cells from the floor to the ceiling and from the glass to the back wall, and the size of the cells of moving air
 
 // ---- device ----
@@ -27,7 +29,7 @@ const canvasFormat = navigator.gpu.getPreferredCanvasFormat()
 const format = canvasFormat + '-srgb'
 context.configure({ device, format: canvasFormat, viewFormats: [format] })
 
-const module = device.createShaderModule({ code: [sceneCode, bloodCode, ballCode, fogCode].join('\n') })
+const module = device.createShaderModule({ code: [sceneCode, hatchCode, bloodCode, ballCode, fogCode].join('\n') })
 
 // ---- resources ----
 
@@ -52,7 +54,7 @@ const shadowLayout = device.createBindGroupLayout({ entries: [
   { binding: 1, visibility: FRAGMENT | COMPUTE, sampler: { type: 'comparison' } },
 ] })
 const fieldLayout = device.createBindGroupLayout({ entries: [
-  { binding: 0, visibility: FRAGMENT | COMPUTE, texture: { viewDimension: '3d' } },
+  { binding: 0, visibility: VERTEX | FRAGMENT | COMPUTE, texture: { viewDimension: '3d' } },
   { binding: 1, visibility: VERTEX | FRAGMENT | COMPUTE, sampler: {} },
   { binding: 2, visibility: VERTEX | FRAGMENT | COMPUTE, texture: {} },
 ] })
@@ -65,8 +67,9 @@ const splatLayout = device.createBindGroupLayout({ entries: [
 const fogLayout = device.createBindGroupLayout({ entries: [
   { binding: 0, visibility: FRAGMENT, texture: { viewDimension: '3d' } },
   ...[6, 7, 8].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })),
-  { binding: 9, visibility: FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+  ...[9, 10, 11, 12].map(binding => ({ binding, visibility: FRAGMENT, texture: { sampleType: 'unfilterable-float' } })),
 ] })
+const concreteLayout = device.createBindGroupLayout({ entries: [6, 7].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })) })
 const reachLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: COMPUTE, storageTexture: { format: 'r32float' } }] })
 const fogPassLayout = device.createBindGroupLayout({ entries: [
   { binding: 1, visibility: COMPUTE, texture: { viewDimension: '3d' } },
@@ -126,7 +129,7 @@ function createFog([width, height]) {
     wind: [blow(c, d), blow(d, c)],
     light: [pass(a, b, c), pass(b, a, c)],
     sum: [pass(b, sum, c), pass(a, sum, c)],
-    read: device.createBindGroup({ layout: fogLayout, entries: [{ binding: 0, resource: sum }, ...[...concrete.views, reach.texture.createView()].map((resource, i) => ({ binding: 6 + i, resource }))] }),
+    read: device.createBindGroup({ layout: fogLayout, entries: [{ binding: 0, resource: sum }, ...[...concrete.views, reach.texture.createView(), ...concrete.hatch].map((resource, i) => ({ binding: 6 + i, resource }))] }),
   }
 }
 
@@ -137,8 +140,14 @@ let reach
 function createConcrete(size) {
   concrete?.textures.forEach(texture => texture.destroy())
   const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
-  const textures = [0, 1, 2].map(() => device.createTexture({ size, format: 'rgba8unorm', usage }))
-  concrete = { size, textures, views: textures.map(texture => texture.createView()), baked: false }
+  // The ceiling takes the upper rows of the picture.
+  const ceiling = [size[0], Math.ceil(size[1] * DEPTH / (DEPTH + EYE_DISTANCE) / 2)]
+  const textures = [0, 1, 2, 3, 4, 5].map(i => device.createTexture(i < 3 ? { size, format: 'rgba8unorm', usage } : { size: ceiling, format: 'rgba16float', usage }))
+  const views = textures.map(texture => texture.createView())
+  concrete = {
+    size, textures, views: views.slice(0, 3), hatch: views.slice(3), baked: false, samples: 0,
+    read: device.createBindGroup({ layout: concreteLayout, entries: [6, 7].map((binding, i) => ({ binding, resource: views[i] })) }),
+  }
   reach?.texture.destroy()
   const blocks = size.map(pixels => Math.ceil(pixels / 8))
   const texture = device.createTexture({ size: blocks, format: 'r32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
@@ -159,6 +168,21 @@ function bakeConcrete(encoder) {
   pass.end()
   concrete.baked = true
 }
+// Works two more samples into the picture of the hatch.
+function lightHatch(encoder) {
+  const pass = encoder.beginRenderPass({ colorAttachments: concrete.hatch.map(view => ({ view, loadOp: concrete.samples ? 'load' : 'clear', storeOp: 'store' })) })
+  pass.setPipeline(hatchPipeline)
+  pass.setBindGroup(0, sceneGroup)
+  pass.setBindGroup(1, emptyGroup)
+  pass.setBindGroup(2, emptyGroup)
+  pass.setBindGroup(3, concrete.read)
+  for (let i = 0; i < 2; i++) {
+    const share = 1 / ++concrete.samples
+    pass.setBlendConstant([share, share, share, share])
+    pass.draw(3, 1, 0, concrete.samples)
+  }
+  pass.end()
+}
 
 // ---- pipelines ----
 
@@ -166,80 +190,70 @@ const letterVertices = [{ arrayStride: 24, attributes: [
   { shaderLocation: 0, offset: 0, format: 'float32x3' },
   { shaderLocation: 1, offset: 12, format: 'float32x3' },
 ] }]
-
+const emptyLayout = device.createBindGroupLayout({ entries: [] })
+const emptyGroup = device.createBindGroup({ layout: emptyLayout, entries: [] })
 const layout = (...bindGroupLayouts) => device.createPipelineLayout({ bindGroupLayouts })
-
 const visible = layout(sceneLayout, shadowLayout, fieldLayout, fogLayout)
+const over = srcFactor => ({ color: { srcFactor, dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } })
+const average = { srcFactor: 'constant', dstFactor: 'one-minus-constant' }
 
-function pipeline(name, buffers = []) {
-  return device.createRenderPipeline({
-    layout: visible,
-    vertex: { module, entryPoint: name + 'Vertex', buffers },
-    fragment: { module, entryPoint: name + 'Fragment', targets: [{ format }] },
-    depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: true },
-    multisample: { count: SAMPLES },
-  })
-}
-const [letterBakePipeline, wallBakePipeline] = [['letter', letterVertices], ['wall', []]].map(([name, buffers]) => device.createRenderPipeline({
+// Into the picture.
+const draw = (name, { buffers = [], blend, topology, depthWriteEnabled = true } = {}) => device.createRenderPipelineAsync({
+  layout: visible,
+  vertex: { module, entryPoint: name + 'Vertex', buffers },
+  fragment: { module, entryPoint: name + 'Fragment', targets: [{ format, blend }] },
+  primitive: { topology },
+  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled },
+  multisample: { count: SAMPLES },
+})
+// Into the three textures of the bare concrete.
+const bake = (name, buffers = []) => device.createRenderPipelineAsync({
   layout: layout(sceneLayout),
   vertex: { module, entryPoint: name + 'Vertex', buffers },
   fragment: { module, entryPoint: name + 'Bake', targets: Array(3).fill({ format: 'rgba8unorm' }) },
   depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: true },
-}))
-const letterPipeline = pipeline('letter', letterVertices)
-const wallPipeline = pipeline('wall')
-const bloodPipeline = device.createRenderPipeline({
-  layout: visible,
-  vertex: { module, entryPoint: 'screenVertex' },
-  fragment: { module, entryPoint: 'bloodFragment', targets: [{ format, blend: {
-    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
-    alpha: { srcFactor: 'zero', dstFactor: 'one' },
-  } }] },
-  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: true },
-  multisample: { count: SAMPLES },
 })
+// Into the shadow map.
+const shade = (entryPoint, { layouts = [], buffers = [], topology, fragment } = {}) => device.createRenderPipelineAsync({
+  layout: layout(sceneLayout, ...layouts),
+  vertex: { module, entryPoint, buffers },
+  fragment: fragment && { module, entryPoint: fragment, targets: [] },
+  primitive: { topology },
+  depthStencil: { format: 'depth32float', depthCompare: 'less', depthWriteEnabled: true },
+})
+const compute = (entryPoints, ...layouts) => entryPoints.map(entryPoint =>
+  device.createComputePipelineAsync({ layout: layout(sceneLayout, ...layouts), compute: { module, entryPoint } }))
 
-const ballPipeline = device.createRenderPipeline({
-  layout: visible,
-  vertex: { module, entryPoint: 'ballVertex' },
-  fragment: { module, entryPoint: 'ballFragment', targets: [{ format, blend: {
-    color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-    alpha: { srcFactor: 'zero', dstFactor: 'one' },
-  } }] },
-  primitive: { topology: 'triangle-strip' },
-  depthStencil: { format: 'depth24plus', depthCompare: 'less', depthWriteEnabled: false },
-  multisample: { count: SAMPLES },
-})
-
-const shadowDepth = { format: 'depth32float', depthCompare: 'less', depthWriteEnabled: true }
-const shadowPipeline = device.createRenderPipeline({
-  layout: layout(sceneLayout),
-  vertex: { module, entryPoint: 'shadowVertex', buffers: letterVertices },
-  depthStencil: shadowDepth,
-})
-const emptyLayout = device.createBindGroupLayout({ entries: [] })
-const emptyGroup = device.createBindGroup({ layout: emptyLayout, entries: [] })
-const dropPipeline = device.createRenderPipeline({
-  layout: layout(sceneLayout, particleLayout, fieldLayout),
-  vertex: { module, entryPoint: 'dropVertex' },
-  primitive: { topology: 'triangle-strip' },
-  depthStencil: shadowDepth,
-})
-const ballShadowPipeline = device.createRenderPipeline({
-  layout: layout(sceneLayout),
-  vertex: { module, entryPoint: 'ballShadowVertex' },
-  fragment: { module, entryPoint: 'ballShadowFragment', targets: [] },
-  primitive: { topology: 'triangle-strip' },
-  depthStencil: shadowDepth,
-})
-const [splatPipeline, ...blurPipelines] = ['splat', 'blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ'].map(entryPoint =>
-  device.createComputePipeline({ layout: layout(sceneLayout, splatLayout, fieldLayout), compute: { module, entryPoint } }))
-const [fogLightPipeline, fogSumPipeline] = ['fogLight', 'fogSum'].map(entryPoint =>
-  device.createComputePipeline({ layout: layout(sceneLayout, shadowLayout, fieldLayout, fogPassLayout), compute: { module, entryPoint } }))
-const reachPipeline = device.createComputePipeline({ layout: layout(sceneLayout, reachLayout, fieldLayout), compute: { module, entryPoint: 'reach' } })
-const windPushPipeline = device.createComputePipeline({ layout: layout(sceneLayout, particleLayout, fieldLayout, windLayout), compute: { module, entryPoint: 'windPush' } })
-const [windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline] = ['windBlow', 'windEven', 'windOdd', 'windFlow'].map(entryPoint =>
-  device.createComputePipeline({ layout: layout(sceneLayout, emptyLayout, fieldLayout, windLayout), compute: { module, entryPoint } }))
+// All at once. One after the other they would take five seconds on the first visit.
+const topology = 'triangle-strip'
+const [
+  letterBakePipeline, wallBakePipeline, hatchPipeline,
+  letterPipeline, wallPipeline, bloodPipeline, ballPipeline,
+  shadowPipeline, dropPipeline, ballShadowPipeline,
+  fogLightPipeline, fogSumPipeline, reachPipeline,
+  windPushPipeline, windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline,
+  splatPipeline, ...blurPipelines
+] = await Promise.all([
+  bake('letter', letterVertices),
+  bake('wall'),
+  device.createRenderPipelineAsync({
+    layout: layout(sceneLayout, emptyLayout, emptyLayout, concreteLayout),
+    vertex: { module, entryPoint: 'hatchVertex' },
+    fragment: { module, entryPoint: 'hatchFragment', targets: Array(3).fill({ format: 'rgba16float', blend: { color: average, alpha: average } }) },
+  }),
+  draw('letter', { buffers: letterVertices }),
+  draw('wall'),
+  draw('blood', { blend: over('src-alpha') }),
+  draw('ball', { blend: over('one'), topology, depthWriteEnabled: false }),
+  shade('shadowVertex', { buffers: letterVertices }),
+  shade('dropVertex', { layouts: [particleLayout, fieldLayout], topology }),
+  shade('ballShadowVertex', { topology, fragment: 'ballShadowFragment' }),
+  ...compute(['fogLight', 'fogSum'], shadowLayout, fieldLayout, fogPassLayout),
+  ...compute(['reach'], reachLayout, fieldLayout),
+  ...compute(['windPush'], particleLayout, fieldLayout, windLayout),
+  ...compute(['windBlow', 'windEven', 'windOdd', 'windFlow'], emptyLayout, fieldLayout, windLayout),
+  ...compute(['splat', 'blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ'], splatLayout, fieldLayout),
+])
 
 // ---- simulation ----
 
@@ -391,6 +405,7 @@ function frame(now) {
 
   const encoder = device.createCommandEncoder()
   if (!concrete.baked) bakeConcrete(encoder)
+  if (concrete.samples < HATCH_SAMPLES) lightHatch(encoder)
   const shadow = encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
     view: shadowMap.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store',
   } })

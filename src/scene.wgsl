@@ -110,8 +110,12 @@ fn sunSpace(p: vec3f) -> vec3f {
   return vec3f(q.xy * vec2f(.5, -.5) + .5, q.z);
 }
 
-// Shadow of the letter: sharp at the contact, softer further away.
-fn shadow(p: vec3f, n: vec3f, pixel: vec2f) -> f32 {
+// In the shadow map the particles are hexagons. On the blood itself that would show, so no shadow there is sharper than
+// this times their radius.
+const HEXAGON = .3;
+
+// Sharp at the contact, softer further away.
+fn shadow(p: vec3f, n: vec3f, sharpest: f32, pixel: vec2f) -> f32 {
   let q = sunSpace(p + n * .015);
   if (any(abs(q.xy - .5) > vec2f(.5)) || q.z > 1.) { return 1.; }
   let size = vec2f(textureDimensions(shadowMap));
@@ -124,7 +128,7 @@ fn shadow(p: vec3f, n: vec3f, pixel: vec2f) -> f32 {
     if (d > .002) { gap += d; hits += 1.; }
   }
   if (hits == 0.) { return 1.; }
-  let radius = clamp(gap / hits * .1, .001, .03);
+  let radius = clamp(gap / hits * .1, sharpest, .03);
   var lit = 0.;
   for (var i = 0; i < 20; i++) {
     lit += textureSampleCompareLevel(shadowMap, shadowSampler, q.xy + spiral(i, 20, spin) * radius, q.z - .001);
@@ -137,7 +141,7 @@ struct Surface {
   normal: vec3f,
   gloss: f32,
   open: f32,        // ambient occlusion
-  glow: f32,        // light from the ball that comes through from behind
+  glow: f32,        // light from the ball that comes through from behind, only blood has it
 }
 
 fn fieldAt(p: vec3f) -> vec2f {
@@ -169,11 +173,13 @@ fn toLetter(p: vec3f) -> f32 {
 // How much of a surface is covered in blood, 0 to 1.
 fn bloody(s: Surface) -> f32 { return smoothstep(.4, .9, 1. - s.albedo.g / s.albedo.r); }
 
-// A film of blood where it has been. n is the normal of the bare shape.
-fn stained(s: Surface, p: vec3f, n: vec3f, way: vec4f) -> Surface {
-  // The field is coarse. Looking a little beside the point gives the stain a ragged edge.
+// How much blood has been at p. The field is coarse: looking a little beside the point gives the stain a ragged edge.
+fn stainAt(p: vec3f, n: vec3f, way: vec4f) -> f32 {
   let ragged = way.xyz - .5;
-  let stain = fieldAt(p + n * .02 + (ragged - n * dot(ragged, n)) * .08).y;
+  return fieldAt(p + n * .02 + (ragged - n * dot(ragged, n)) * .08).y;
+}
+// The film it left there. n is the normal of the bare shape.
+fn stained(s: Surface, stain: f32, n: vec3f, way: vec4f) -> Surface {
   if (stain < .01) { return s; }
   let runs = way.w * 1.3 - .2;
   let film = smoothstep(.0, .3, stain - runs * .95);
@@ -183,30 +189,35 @@ fn stained(s: Surface, p: vec3f, n: vec3f, way: vec4f) -> Surface {
 }
 
 fn shade(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
-  let view = normalize(scene.eye - p);
   var direct = beam(p) * step(0., dot(s.normal, scene.sun) + .2);
-  if (direct > 0.) { direct *= shadow(p, s.normal, pixel) * scene.lamp; }
-  var light = LAMP * max(dot(s.normal, scene.sun), 0.) * direct * SHAFT;
+  if (direct > 0.) { direct *= shadow(p, s.normal, select(.001, HEXAGON * scene.radius, s.glow > 0.), pixel) * scene.lamp; }
+  let shine = pow(max(dot(s.normal, normalize(normalize(scene.eye - p) + scene.sun)), 0.), 60.) * 5.;
+  // Up in the shaft the light comes from its bright walls, from all around.
+  let around = LAMP * scene.lamp * 1.6 * smoothstep(-.05, .3, p.y - scene.tank.y) * (.7 + .3 * s.normal.y);
+  return dusk(p, s, pixel) + s.albedo * around + LAMP * direct * (s.albedo * max(dot(s.normal, scene.sun), 0.) * SHAFT + shine * s.gloss);
+}
 
+// The light outside the beam.
+fn dusk(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
+  let view = normalize(scene.eye - p);
   // Light that bounces off the lit patch of floor. Once there is blood, it comes back red.
   let pool = vec3f(0, .1, -.35) - p;
   let bounce = max(dot(s.normal, normalize(pool)) * .75 + .25, 0.) / (.9 + dot(pool, pool));
   let flooded = fieldAt(vec3f(0, .06, -.6)).y;
-  light += mix(vec3f(.8, .82, .72), vec3f(.95, .66, .58), flooded) * (bounce * 2.6 + .11) * scene.lamp * s.open;
+  var light = mix(vec3f(.8, .82, .72), vec3f(.95, .66, .58), flooded) * (bounce * 2.6 + .11) * scene.lamp * s.open;
 
   // The hatch is a window: everything that faces it gets some of its light.
   let window = vec3f(scene.hatch.x, scene.tank.y + .1, scene.hatch.y) - p;
   let to = normalize(window);
   light += LAMP * SKY * (max(dot(s.normal, to), 0.) * .8 + .2) * max(to.y + .1, 0.) / (.6 + dot(window, window) * .45) * scene.lamp * s.open;
 
-  let shine = pow(max(dot(s.normal, normalize(view + scene.sun)), 0.), 60.) * direct * 5.;
   let sheen = pow(max(dot(reflect(-view, s.normal), normalize(vec3f(scene.hatch.x, scene.tank.y, scene.hatch.y) - p)), 0.), 24.) * scene.lamp * .35;
   let ball = ballAt(p + s.normal * .03, pixel);
   let at = normalize(scene.ball.xyz - p);
   light += ball * (max(dot(s.normal, at), 0.) * .92 + .08 * s.open);
   let spark = pow(max(dot(s.normal, normalize(view + at)), 0.), 40.) * 2.;
 
-  return s.albedo * light + LAMP * (shine + sheen * s.open) * s.gloss + ball * (spark * s.gloss + s.glow * vec3f(1., .02, .014));
+  return s.albedo * light + LAMP * sheen * s.open * s.gloss + ball * (spark * s.gloss + s.glow * vec3f(1., .02, .014));
 }
 
 // Film: vignette, tone curve and grain.
@@ -268,11 +279,13 @@ struct Baked {
   @location(1) slope: vec4f,      // how the relief bends the surface, and which surface it is
   @location(2) way: vec4f,        // where blood runs: a ragged offset, and the height of its rivulets
 }
-// In the ceiling, tone.a is how much of the pixel is the hatch. That part gives light: way has its colour, slope.x
-// how much of it is a bar of the grate, and slope.y the distance from the ceiling to that bar.
 @group(3) @binding(6) var bakedTone: texture_2d<f32>;
 @group(3) @binding(7) var bakedSlope: texture_2d<f32>;
 @group(3) @binding(8) var bakedWay: texture_2d<f32>;
+// What the view sees up in the hatch.
+@group(3) @binding(10) var hatchGlow: texture_2d<f32>;
+@group(3) @binding(11) var hatchBody: texture_2d<f32>;
+@group(3) @binding(12) var hatchTurn: texture_2d<f32>;
 
 // Square roots, because eight bits are few for something this dark and this flat.
 // Which way a wall faces tells it from the others and from the letter, which has no n here.
@@ -315,8 +328,8 @@ struct Letter {
 
 @fragment fn letterBake(v: Letter) -> Baked {
   let e = max(length(fwidth(v.p)) * .5, .0015);
-  let h = relief(v.p);
-  let slope = vec3f(relief(v.p + vec3f(e, 0, 0)), relief(v.p + vec3f(0, e, 0)), relief(v.p + vec3f(0, 0, e))) - h;
+  var slope = vec3f(-relief(v.p));
+  for (var i = 0; i < 3; i++) { slope[i] += relief(v.p + e * vec3f(vec3(i) == vec3(0, 1, 2))); }
 
   // Water that ran down the faces, and worn, paler edges.
   let runs = smoothstep(.5, .8, fbm(vec3f(v.p.x * 8., v.p.y * .6, v.p.z * 8.), 3));
@@ -328,7 +341,7 @@ struct Letter {
 @fragment fn letterFragment(v: Letter) -> @location(0) vec4f {
   let b = baked(v.clip.xy, vec3f(0));
   let open = mix(.6, 1., smoothstep(0., .9, v.p.y));
-  let s = stained(Surface(b.tone.rgb, bend(v.n, b.slope.xyz), .03, open, 0.), v.p, v.n, b.way);
+  let s = stained(Surface(b.tone.rgb, bend(v.n, b.slope.xyz), .03, open, 0.), stainAt(v.p, v.n, b.way), v.n, b.way);
   return develop(air(shade(v.p, s, v.clip.xy), v.p, bloody(s)), v.p, v.clip.xy);
 }
 
@@ -359,7 +372,8 @@ struct Form {
 }
 fn form(p: vec3f, n: vec3f) -> Form {
   let size = select(scene.tank.xz, select(scene.tank.xy, scene.tank.zy, n.x != 0.), n.y == 0.);
-  let at = select(p.xz + size * .5, select(vec2f(p.x + size.x * .5, p.y), vec2f(p.z + size.x * .5, p.y), n.x != 0.), n.y == 0.);
+  let up = p.y - .45 * step(scene.tank.y, p.y);     // the shaft has a joint of its own
+  let at = select(p.xz + size * .5, vec2f(select(p.x, p.z, n.x != 0.) + size.x * .5, up), n.y == 0.);
   let panel = size / max(round(size / vec2f(1.75, 1.)), vec2f(1));
   let local = fract(at / panel) * panel;
   let edge = min(local, panel - local);
@@ -376,6 +390,11 @@ fn wallRelief(p: vec3f, n: vec3f) -> f32 {
   return relief(p) + (f.id - .5) * .004 - joint - tie;
 }
 
+// Distance from the opening in the ceiling.
+fn beside(p: vec3f) -> f32 {
+  return length(max(abs(p.xz - scene.hatch) - HATCH, vec2f(0)));
+}
+
 fn wallTone(p: vec3f, n: vec3f) -> vec3f {
   let f = form(p, n);
   var c = tone(p) * mix(.84, 1.12, f.id);
@@ -385,10 +404,10 @@ fn wallTone(p: vec3f, n: vec3f) -> vec3f {
   c *= 1. - upright * .8 * smoothstep(.021, .015, f.tie);
   let weep = smoothstep(.02, .004, abs(f.below.x + (noise(p * 14.) - .5) * .02)) * smoothstep(0., -.03, f.below.y) * smoothstep(-.34, -.05, f.below.y);
   c *= 1. - upright * .4 * weep * step(.45, hash(vec3i(floor(p * 2.) + n * 3.)));
-  // Water from the ceiling: every streak ends at its own height.
+  // Water from the ceiling: every streak ends at its own height. It comes down the shaft too, and creeps over the edge.
   let column = fbm(vec3f(p.x * 5.5, p.y * .22, p.z * 5.5), 4);
   let streak = smoothstep(0., .1, column - .4 - (scene.tank.y - p.y) * .085);
-  c *= 1. - upright * .6 * streak;
+  c *= 1. - .6 * streak * select(upright, exp(-9. * beside(p)), n.y < 0.);
   // Damp creeping up from the floor.
   let damp = smoothstep(.5, .0, p.y - fbm(p * 3., 3) * .45);
   c *= 1. - upright * .5 * damp;
@@ -411,132 +430,70 @@ fn rod(o: vec2f, d: vec2f, radius: f32, pixel: f32) -> Rod {
   return Rod(smoothstep(pixel, -pixel, miss - radius), at, normalize(o + d * at));
 }
 
-// Rusty steel between the glare of the shaft above and the dark room below.
-fn steel(q: vec3f, n: vec3f, ray: vec3f) -> vec3f {
-  let scale = fbm(q * vec3f(38., 38., 13.), 4);
-  let normal = normalize(n + (vec3f(noise(q * 45.), noise(q * 45. + 7.), noise(q * 45. + 19.)) - .5) * .35);
-  let mirror = reflect(ray, normal);
-  let glare = LAMP * mix(.05, 1.5, smoothstep(-.1, .55, mirror.y));
-  let sky = LAMP * (.1 + 1.6 * smoothstep(-.5, .9, normal.y));
-  let rust = mix(vec3f(.05, .045, .042), vec3f(.17, .085, .045), smoothstep(.35, .6, scale));
-  let worn = smoothstep(.6, .3, scale);
-  return rust * sky + glare * mix(.03, .12, worn);
-}
-
-// Looking up into the hatch: the lit concrete of the shaft with the bars in front of it.
-// p is where the view passes the ceiling, h the same relative to the centre of the hatch.
-struct Look {
-  light: vec3f,
-  bar: f32,         // how much of the pixel is a bar
-  near: f32,        // from p to that bar
-  dry: f32,         // how much blood it takes to show on the concrete
-}
-fn lookUp(p: vec3f, h: vec2f, pixel: f32) -> Look {
-  let ray = normalize(p - scene.eye);
-  let t = (sign(ray.xz) * HATCH - h) / ray.xz;
-  let back = t.y < t.x;
-  let far = min(t.x, t.y);
-  let q = p + ray * far;
-  let n = select(vec3f(-sign(ray.x), 0, 0), vec3f(0, 0, 1), back);
-  let rise = q.y - p.y;
-  let local = vec3f(h.x, 0., h.y) + ray * far;
-
-  // Concrete. Below the bars it lies in their shadow, and rust has run down from every one of them.
-  let lit = max(dot(bend(n, vec3f(0, (fbm(q * 30., 3) - .45) * .5, 0)), scene.sun), 0.) + .07;
-  let shade = mix(bars(hatch(q), .008), 1., smoothstep(-.005, .01, rise - BAR_RISE));
-  let along = select(abs(local.z), abs(fract(local.x / BAR_GAP) - .5) * BAR_GAP, back);
-  let stain = smoothstep(.05, .01, along + (noise(q * 40.) - .5) * .03) * smoothstep(BAR_RISE + .02, BAR_RISE - .03, rise);
-  let touch = 1. - .75 * exp(-max(length(vec2f(along, rise - BAR_RISE)) - BAR, 0.) * 45.);
-  let skin = mix(vec3f(1), tone(q * 3.1), .4) * (1. - .3 * bubbles(q));
-  var look = Look(vec3f(0), 0., 0., fbm(vec3f(q.xz * 11., q.y).xzy, 3) * .8);
-  var color = skin * .42 * mix(vec3f(1), vec3f(.42, .22, .13), stain * .8) * touch;
-  color *= LAMP * (lit * mix(.18, 1., shade)) * SHAFT * mix(.3, 1.5, smoothstep(0., .6, rise));
-
-  // The cross bar lies on top of the long bars, so it is drawn first.
-  let width = pixel * (length(p - scene.eye) + .2);
-  let up = p.y + BAR_RISE;
-  let cross = rod(vec2f(h.y, p.y - up - BAR * 1.5), ray.zy, BAR * .8, width);
-  if (cross.at < far) {
-    color = mix(color, steel(p + ray * cross.at, vec3f(0, cross.n.y, cross.n.x), ray), cross.cover);
-  }
-  // Long bars, far to near.
-  let toBars = h.x + ray.x * BAR_RISE / ray.y;
-  let nearest = floor(toBars / BAR_GAP);
-  for (var i = 1.; i > -1.5; i -= 1.) {
-    let axis = (nearest + .5 + i * sign(ray.x)) * BAR_GAP;
-    let long = rod(vec2f(h.x - axis, p.y - up), ray.xy, BAR, width);
-    if (abs(axis) < HATCH.x && long.at < far) {
-      color = mix(color, steel(p + ray * long.at, vec3f(long.n, 0), ray), long.cover);
-      if (long.cover > look.bar) { look.bar = long.cover; look.near = long.at; }
-    }
-  }
-  look.light = color;
-  return look;
-}
-
 @fragment fn wallBake(v: Wall) -> Baked {
   let e = max(length(fwidth(v.p)) * .5, .0015);
-  let h = wallRelief(v.p, v.n);
-  let slope = vec3f(
-    wallRelief(v.p + vec3f(e, 0, 0), v.n),
-    wallRelief(v.p + vec3f(0, e, 0), v.n),
-    wallRelief(v.p + vec3f(0, 0, e), v.n)) - h;
-  let puddle = smoothstep(.42, .6, fbm(v.p * vec3f(1.7, 1, 1.7) + 3., 3)) * f32(v.n.y > .5);
-  let pixel = length(fwidth(normalize(v.p - scene.eye))) * .6;
-  let b = bake(v.p, v.n, vec3f(.27) * wallTone(v.p, v.n), slope / e, puddle);
-  let opening = v.p.xz - scene.hatch;
-  let rim = max(abs(opening.x) - HATCH.x, abs(opening.y) - HATCH.y);
-  if (v.n.y > -.5 || rim > .04) { return b; }
-
-  // The rim is chipped, and behind it the view goes on up the shaft.
-  let chip = max(fbm(v.p * 8., 3) - .45, 0.) * .07;
-  var much = smoothstep(.004, -.004, rim - chip);
-  var look = Look(tone(v.p * 3.) * LAMP * .16 * (.5 + noise(v.p * 50.)), 0., 0., b.way.w);
-  if (rim < 0.) {
-    let up = lookUp(v.p, opening, pixel);
-    let part = smoothstep(0., -.006, rim);
-    look = Look(mix(look.light, up.light, part), up.bar, up.near, up.dry);
-    much = mix(much, 1., part);
+  var p = v.p;
+  var n = v.n;
+  var rust = 0.;
+  if (v.n.y < -.5) {
+    // Behind the opening lies the wall of the shaft. Rust runs down it from where the bars go in.
+    p += normalize(v.p - scene.eye) * shaftAt(v.p);
+    let q = p - vec3f(scene.hatch.x, scene.tank.y, scene.hatch.y);
+    let back = HATCH.y + q.z < HATCH.x - abs(q.x);
+    if (q.y > 0.) { n = select(vec3f(-sign(q.x), 0, 0), vec3f(0, 0, 1), back); }
+    let along = select(abs(q.z), abs(fract(q.x / BAR_GAP) - .5) * BAR_GAP, back);
+    rust = smoothstep(.05, .0, along + (noise(p * vec3f(50., 7., 50.)) - .5) * .06) * smoothstep(BAR_RISE + .03, BAR_RISE - .03, q.y);
+    rust *= exp(-25. * beside(p));
   }
-  return Baked(vec4f(b.tone.rgb, much), vec4f(sqrt(vec2f(look.bar, look.near) * .5) * .5 + .5, .5, b.slope.a), vec4f(sqrt(look.light * .25), look.dry));
+  var slope = vec3f(-wallRelief(p, n));
+  for (var i = 0; i < 3; i++) { slope[i] += wallRelief(p + e * vec3f(vec3(i) == vec3(0, 1, 2)), n); }
+  let puddle = smoothstep(.42, .6, fbm(p * vec3f(1.7, 1, 1.7) + 3., 3)) * f32(v.n.y > .5);
+  return bake(p, v.n, .27 * wallTone(p, n) * mix(vec3f(1), vec3f(.5, .27, .15), rust * .7), slope / e, puddle);
 }
 
 @fragment fn wallFragment(v: Wall) -> @location(0) vec4f {
   let b = baked(v.clip.xy, v.n);
-  let hatch = b.tone.a * f32(v.n.y < -.5);
-  let opening = v.p.xz - scene.hatch;
-  let rim = max(abs(opening.x) - HATCH.x, abs(opening.y) - HATCH.y);
+  var up = Traced(vec4f(0), vec4f(0), vec4f(0));
+  if (v.n.y < -.5) {
+    let at = vec2i(v.clip.xy);
+    up = Traced(textureLoad(hatchGlow, at, 0), textureLoad(hatchBody, at, 0), textureLoad(hatchTurn, at, 0));
+  }
+  let share = up.glow.a;
   var color = vec3f(0);
   var red = 0.;
-  if (hatch < 1.) {
-    // Corners are dark, and so is the floor under the letter.
-    let size = scene.tank;
-    let near = vec3f(size.x * .5 - abs(v.p.x), min(v.p.y, size.y - v.p.y), v.p.z + size.z * .5) + abs(v.n) * 9.;
-    var open = (1. - .6 * exp(-near.x * 3.)) * (1. - .6 * exp(-near.y * 3.)) * (1. - .6 * exp(-near.z * 3.));
-    let foot = length(max(abs(v.p.xz) - vec2f(.9, .2), vec2f(0)));
-    open *= 1. - .6 * exp(-foot * 4.) * f32(v.n.y > .5);
-
+  // Corners are dark, and so is the floor under the letter.
+  let size = scene.tank;
+  let near = vec3f(size.x * .5 - abs(v.p.x), min(v.p.y, size.y - v.p.y), v.p.z + size.z * .5) + abs(v.n) * 9.;
+  var open = (1. - .6 * exp(-near.x * 3.)) * (1. - .6 * exp(-near.y * 3.)) * (1. - .6 * exp(-near.z * 3.));
+  let foot = length(max(abs(v.p.xz) - vec2f(.9, .2), vec2f(0)));
+  open *= 1. - .6 * exp(-foot * 4.) * f32(v.n.y > .5);
+  if (share < 1.) {
     let puddle = b.tone.a * f32(v.n.y > .5);
     let normal = normalize(mix(bend(v.n, b.slope.xyz), v.n, puddle * .9));
-    let s = stained(Surface(b.tone.rgb * mix(1., .45, puddle), normal, mix(.03, .5, puddle), open, 0.), v.p, v.n, b.way);
+    let s = stained(Surface(b.tone.rgb * mix(1., .45, puddle), normal, mix(.03, .5, puddle), open, 0.), stainAt(v.p, v.n, b.way), v.n, b.way);
     color = shade(v.p, s, v.clip.xy);
     red = bloody(s);
-    if (v.n.y < -.5) {
-      // The rim of the hatch catches the light of the shaft.
-      color += b.tone.rgb * LAMP * scene.lamp * (1.5 * exp(-max(rim, 0.) * 40.) + .25 * exp(-max(rim, 0.) * 6.));
-    }
   }
-  if (hatch > 0.) {
-    // Blood dyes the pale concrete, and lies on the dark bars.
+  var light = up.glow.rgb;
+  if (share > 0.) {
+    // On the edge of a bar the pixel shows both, the bar and the wall behind it.
     let ray = normalize(v.p - scene.eye);
-    let bar = b.slope.x;
-    let side = (sign(ray.xz) * HATCH - opening) / ray.xz;
-    let far = select(min(side.x, side.y), 0., rim > 0.);
-    let dyed = smoothstep(.1, .5, fieldAt(v.p + ray * (far - .03)).y - b.way.w) * (1. - bar);
-    let wet = smoothstep(.15, .5, fieldAt(v.p + ray * (b.slope.y - .03)).y) * bar;
-    let light = b.way.rgb * b.way.rgb * 4. * mix(vec3f(1), vec3f(.3, .008, .006), dyed) + vec3f(.035, .0007, .0005) * wet;
-    color = mix(color, light * scene.lamp, hatch);
-    red *= 1. - hatch;
+    let n = normalize(up.turn.xyz);
+    let bare = up.body.rgb / share;
+    let bar = up.body.a / share;
+    let p = v.p + ray * up.turn.w / share;
+    let wall = shaftAt(v.p);
+    let clean = Surface(bare, n, .03, open, 0.);
+    var s = stained(clean, stainAt(v.p + ray * wall, n, b.way), n, b.way);
+    if (bar > 0.) {
+      let near = v.p + ray * clamp((up.turn.w / share - wall * (1. - bar)) / bar, 0., wall);
+      let way = vec4f(noise(near * 38.), noise(near * 38. + 5.), noise(near * 38. + 9.), noise(near * 55.));
+      let on = stained(clean, stainAt(near, n, way), n, way);
+      s = Surface(mix(s.albedo, on.albedo, bar), mix(s.normal, on.normal, bar), mix(s.gloss, on.gloss, bar), open, 0.);
+    }
+    color = mix(color, dusk(p, s, v.clip.xy), share);
+    red = mix(red, bloody(s), share);
+    light *= mix(vec3f(1), s.albedo / bare, share);
   }
-  return develop(air(color, v.p, red), v.p, v.clip.xy);
+  return develop(air(color + light * scene.lamp, v.p, red), v.p, v.clip.xy);
 }
