@@ -389,10 +389,11 @@ const shade = (entryPoint, { layouts = [], fragment } = {}) => device.createRend
 const compute = (entryPoints, ...layouts) => entryPoints.map(entryPoint =>
   device.createComputePipelineAsync({ layout: layout(sceneLayout, ...layouts), compute: { module, entryPoint } }))
 
-// Blood runs further down the logo of the loader with every pipeline that is ready.
+// Light falls on the logo of the loader with the first pipeline that is ready, and blood runs further down with every one.
 let made = 0
 const counted = pipelines => pipelines.map(async pipeline => {
   await pipeline
+  loader.className = 'lit'
   loader.style.setProperty('--level', ++made / (pipelines.length + 1))
   return pipeline
 })
