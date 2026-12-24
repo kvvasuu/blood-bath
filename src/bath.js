@@ -102,15 +102,6 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
     return [...at, ...speed.map(v => v * slow), ball.radius / cell[0]]
   }
 
-  // Blood lets gravity point straight down. What else pulls is added to the speeds right after that, before the pressure has its say.
-  function lean(k, down) {
-    if (!pull) return
-    const [x, y, z] = [pull[0], pull[1] + down, pull[2]].map((v, i) => v / cell[i] * STEP)
-    const speeds = new Float32Array(wasm.memory.buffer, parts, k), drop = new Float32Array(wasm.memory.buffer, spray, drops * 8)
-    for (let i = 16; i < k; i += 32) for (let j = i; j < i + 4; j++) { speeds[j] += x; speeds[j + 4] += y; speeds[j + 8] += z }
-    for (let i = 4; i < drop.length; i += 8) { drop[i] += x; drop[i + 1] += y; drop[i + 2] += z }
-  }
-
   return {
     id, n, cell,
     shape: () => ({ size: map, distance: new Float32Array(wasm.memory.buffer, shape, area).map(d => d * cell[1]) }),
@@ -136,13 +127,14 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
       }
       wasm.bath_ball(parts, k, ...sphere, BOUNCE)
       wasm.bath_block(open, length, au, length, av, length, aw, length, open1, length, au1, length, av1, length, aw1, length, moved, length, ...n, ...sphere)
-      const down = pull ? Math.min(Math.max(-pull[1], 3), 36) : GRAVITY   // it cannot do without any
-      wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, down / cell[1], ...shaft, ...grate)
-      lean(k, down)
+      // Blood clings and comes to rest by how strong gravity is, so it always needs some that points down. The rest is extra.
+      const down = pull ? Math.min(Math.max(-pull[1], 3), 36) : GRAVITY
+      const gravity = [down / cell[1], ...pull ? [pull[0] / cell[0], (pull[1] + down) / cell[1], pull[2] / cell[2]] : [0, 0, 0]]
+      wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, ...gravity, ...shaft, ...grate)
       wasm.bath_to_grid(parts, k, open1, length, au1, length, av1, length, aw1, length, u, faces, v, faces, w, faces, full, length, density, length, flow, length, blood, half, ...n)
       wasm.bath_pressure(open1, length, au1, length, av1, length, aw1, length, moved, length, density, length, flow, length, blood, half, u, faces, v, faces, w, faces, push, half, list, blocks * 3, block, blocks * 28, ...n, ROUNDS, STIFFNESS)
       wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, shock, particles, ...n, flip, PULL)
-      const flown = wasm.bath_fly(spray, drops * 8, spots + landed * 32, (LANDED - landed) * 8, full, length, wet, length, shape, area, thick, ...n, STEP, down / cell[1], ...shaft)
+      const flown = wasm.bath_fly(spray, drops * 8, spots + landed * 32, (LANDED - landed) * 8, full, length, wet, length, shape, area, thick, ...n, STEP, ...gravity, ...shaft)
       landed += flown >>> 16
       drops = wasm.bath_burst(parts, k, shock, particles, spray, DROPS * 8, flown & 65535, cell[1], 20000 / particles * (ball?.alone ? 1 + (WILD.spray - 1) * fury : 1), STEP, steps * 1000003)
       return count
