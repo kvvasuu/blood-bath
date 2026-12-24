@@ -14,6 +14,9 @@ const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .17, speed: 2.8, d
 const module = fetch(wasm).then(r => r.arrayBuffer()).then(b => WebAssembly.compile(b))
 addEventListener('unhandledrejection', e => setTimeout(() => { throw e.reason }))   // the page only hears of errors outside promises
 let ball = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
+// Timers wait at least 4 ms, and with many particles there is no time for that. A message to itself comes at once.
+const { port1, port2 } = new MessageChannel()
+port1.onmessage = tick
 
 onmessage = async ({ data }) => {
   if ('ball' in data) { ball = data.ball; return }
@@ -126,7 +129,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
     },
     // The particles, then the drops in the air, then those that have landed since the last time.
     copy(buffer) {
-      const all = { drops, landed }, to = new Float32Array(buffer)
+      const all = { drops, landed, time: steps * STEP }, to = new Float32Array(buffer)
       let at = 0
       for (const [from, size] of [[parts, count], [spray, drops], [spots, landed]]) {
         to.set(new Float32Array(wasm.memory.buffer, from, size * 8), at)
@@ -148,5 +151,7 @@ function tick() {
   const buffer = spare.pop()
   postMessage({ id: bath.id, buffer, count, ...bath.copy(buffer), ms, at: performance.timeOrigin + due }, [buffer])
   due += STEP * 1000
-  timer = setTimeout(tick, Math.max(0, due - performance.now()))
+  const rest = due - performance.now()
+  if (rest > 4) timer = setTimeout(tick, rest)
+  else port2.postMessage(0)
 }

@@ -25,6 +25,7 @@
   select { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
   input { width: 9rem; margin: 0; accent-color: #a01210; cursor: pointer; }
   button { display: none; }
+  .showcase :is(output, form, button) { display: none; }
   @media (max-width: 1280px) { output { bottom: 2.5rem; } }
   /* On a phone everything fits below the surface of the blood, and the controls wait behind a button. */
   @media (max-width: 480px), (pointer: coarse) {

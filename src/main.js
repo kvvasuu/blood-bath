@@ -1,4 +1,5 @@
 import { BOXES, DEPTH as LOGO_DEPTH } from './logo.js'
+import { LAMP, PARTICLES, showcase } from './showcase.js'
 import sceneCode from './scene.wgsl?raw'
 import bloodCode from './blood.wgsl?raw'
 import ballCode from './ball.wgsl?raw'
@@ -11,7 +12,8 @@ import sprayCode from './spray.wgsl?raw'
 const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2, SHAFT = .625   // metres, the shaft is the same as in bath.js
 const EYE_DISTANCE = 3.4
 const HATCH = [1.15, .62], BARS = { gap: .29, radius: .034, rise: .13 }   // the same as in scene.wgsl
-const MAX_PARTICLES = 100000, FINER = 4   // voxels of the surface per cell of the simulation
+const MAX_PARTICLES = 200000   // for ?particles= in the address, the slider ends sooner
+const FINER = 4   // voxels of the surface per cell of the simulation
 const DROPS = 4096, SPOTS = 8192   // drops of the spray in the air, the same as in bath.js, and spots where some have landed
 const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
 const SAMPLES = 4
@@ -207,7 +209,7 @@ function lightHatch(encoder) {
 
 const status = document.querySelector('output')
 const worker = new Worker(new URL('./bath.js', import.meta.url), { type: 'module' })
-const blood = { id: 0, count: 0, drops: 0, at: 0, ms: 0 }
+const blood = { id: 0, count: 0, drops: 0, at: 0, ms: 0, time: 0 }
 let logoMap = null   // distance to the outline of the logo, 8 samples per cell
 
 worker.onerror = e => {
@@ -232,13 +234,13 @@ worker.onmessage = ({ data }) => {
     pourOn()
     return
   }
-  const { buffer, count, drops, landed, at, ms } = data
+  const { buffer, count, drops, landed, time, at, ms } = data
   device.queue.writeBuffer(particleBuffer, 0, buffer, 0, count * 32)
   device.queue.writeBuffer(dropBuffer, 0, buffer, count * 32, drops * 32)
   land(new Float32Array(buffer, (count + drops) * 32, landed * 8))
   buffers.push(buffer)
   pourOn()
-  Object.assign(blood, { count, drops, at, ms: blood.ms + (ms - blood.ms) * (blood.ms ? .05 : 1) })
+  Object.assign(blood, { count, drops, time, at, ms: blood.ms + (ms - blood.ms) * (blood.ms ? .05 : 1) })
   scene[54] = count
 }
 // A new spot takes the place of the oldest one, and that has faded by then.
@@ -345,6 +347,15 @@ canvas.addEventListener('click', e => {
   ball.on = !ball.on
   if (touch) ball.on ? point(e) : ball.target = null
 })
+
+// With ?showcase in the address it follows a way of its own.
+const address = new URLSearchParams(location.search), showing = address.has('showcase')
+if (showing) document.body.className = 'showcase'
+function direct(t) {
+  const { place, on } = showcase(t)
+  ball.target = place && [(place[0] - .5) * scene[40], (.5 - place[1]) * scene[41]]
+  ball.on = on
+}
 
 const step = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t) }
 function moveBall(dt) {
@@ -519,7 +530,7 @@ function build(aspect) {
 // Starts with an empty cell. Waits until the window or the slider has stopped changing.
 function pour() {
   blood.id++
-  blood.count = blood.drops = spots.count = 0
+  blood.count = blood.drops = blood.time = spots.count = 0
   createField([1, 1, 1], { size: [1, 1], distance: [0] })
   logoMap = null
   clearTimeout(restart)
@@ -527,7 +538,9 @@ function pour() {
 }
 const slider = document.querySelector('input')
 const showCount = () => { slider.nextElementSibling.textContent = slider.valueAsNumber.toLocaleString('en') }
-slider.max = handheld ? 50000 : MAX_PARTICLES
+const asked = Math.min(+address.get('particles') || 0, MAX_PARTICLES)
+slider.max = handheld ? 50000 : Math.max(slider.max, asked)
+slider.value = asked || (showing ? PARTICLES : slider.value)
 slider.addEventListener('input', () => { showCount(); pour() })
 showCount()
 
@@ -559,12 +572,15 @@ function frame(now) {
 function paint(now) {
   resize()
   scene[35] = now / 1000
-  scene[39] = lamp(now / 1000)
   scene[43] = Math.min(now - last, 100) / 1000
   scene[67] = (scene[67] + 1) % 1024
   last = now
-  moveBall(Math.min(scene[43], .05))
   scene[51] = Math.min(Math.max(performance.timeOrigin + now - blood.at, 0), 34) / 1000
+  // The showcase goes by the time of the simulation, so it stays with the blood on a slow computer.
+  const time = blood.time + scene[51]
+  scene[39] = lamp(showing ? time + LAMP : now / 1000)
+  if (showing) direct(time)
+  moveBall(Math.min(scene[43], .05))
   device.queue.writeBuffer(sceneBuffer, 0, scene)
 
   clock.on = !clock.busy && ++clock.turn % 8 === 0
