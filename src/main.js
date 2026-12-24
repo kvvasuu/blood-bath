@@ -7,6 +7,8 @@ import fogCode from './fog.wgsl?raw'
 import hatchCode from './hatch.wgsl?raw'
 import logoCode from './logo.wgsl?raw'
 import sprayCode from './spray.wgsl?raw'
+import soundWasm from './sound.wasm?url'
+import soundUrl from './sound.js?worker&url'
 
 // The glass is the screen: the cell takes its proportions and the camera looks straight at the back wall.
 const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2, SHAFT = .625   // metres, the shaft is the same as in bath.js
@@ -273,7 +275,7 @@ function land(drops) {
 // Twice a second. It counts the pictures the graphics card has finished, not the ones the page has asked for.
 let finished = 0, since = 0
 const handheld = matchMedia('(pointer: coarse)').matches   // a phone or a tablet
-const hint = handheld ? 'drag to stir, tap for light' : 'move to stir, click for light'
+const hint = handheld ? 'drag to stir, tap for light and sound' : 'move to stir, click for light and sound'
 function report(now) {
   const fps = finished / (now - since) * 1000
   ease(fps)
@@ -397,10 +399,38 @@ function moveBall(dt) {
       at[i] += move
     })
   }
-  worker.postMessage({ ball: target && { at: [...at], radius: (radius + skin) * ball.size, alone: showing } })
+  worker.postMessage({ ball: target && { at: [...at], radius: (radius + skin) * ball.size, alone: showing, glow: ball.glow } })
   scene[57] = radius * ball.size
   scene.set([...at, ball.glow, ...ball.speed], 60)
 }
+
+// ---- sound: Blood makes it on the audio thread, which hears of every step straight from the simulation ----
+
+const audible = document.querySelector('[type=checkbox]')
+let sound = null
+function listen() {
+  if (!audible.checked) {
+    worker.postMessage({ ear: null })
+    sound?.close()
+    sound = null
+    return
+  }
+  if (sound) { sound.resume(); return }   // a phone stops it while the page is in the background
+  if (navigator.audioSession) navigator.audioSession.type = 'playback'   // or an iPhone in silent mode stays silent
+  const audio = sound = new AudioContext()
+  audio.resume()
+  Promise.all([fetch(soundWasm).then(r => r.arrayBuffer()), audio.audioWorklet.addModule(soundUrl)]).then(([bytes]) => {
+    if (audio !== sound) return   // switched off in the meantime
+    const { port1, port2 } = new MessageChannel()
+    const cell = new AudioWorkletNode(audio, 'cell', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { bytes } })
+    cell.port.postMessage(port1, [port1])
+    worker.postMessage({ ear: port2 }, [port2])
+    cell.connect(audio.destination)
+  })
+}
+canvas.addEventListener('pointerup', listen)   // browsers stay silent until the first click
+audible.addEventListener('change', listen)
+document.addEventListener('visibilitychange', () => document.hidden ? sound?.suspend() : sound?.resume())
 
 // ---- pipelines ----
 
@@ -550,7 +580,7 @@ function pour() {
   clearTimeout(restart)
   restart = setTimeout(() => worker.postMessage({ ...room, particles: slider.valueAsNumber, id: blood.id, rush: showing }), shown ? 200 : 0)
 }
-const slider = document.querySelector('input')
+const slider = document.querySelector('[type=range]')
 const showCount = () => { slider.nextElementSibling.textContent = slider.valueAsNumber.toLocaleString('en') }
 const asked = Math.min(+address.get('particles') || 0, MAX_PARTICLES)
 slider.max = handheld ? 50000 : Math.max(slider.max, asked)

@@ -1,0 +1,292 @@
+/// The sound of the cell. A liquid sounds of its bubbles: each of them rings for a moment and dies away. All that is wet
+/// here is made of them and of some noise, the concrete answers with an echo. The host owns all buffers.
+namespace sound
+
+const TURN: f32 = 6.2831853
+/// Numbers per four bubbles: where they are on their circles, x and y, how they turn and fade from one sample to the
+/// next, how loud they are on the left and on the right, and how much faster they turn with every block of samples.
+const RING: u64 = 28
+/// Samples in each of the eight lines of the echo, and in the one for the first reflections. A power of two.
+const LINE: u64 = 4096
+
+@overflow(wrap)
+fn random(seed: u32) -> f32 {
+    let a = seed * 747796405u32 + 2891336453u32
+    let b = ((a >> ((a >> 28u32) + 4u32)) ^ a) * 277803737u32
+    (((b >> 22u32) ^ b) >> 8u32).to_f32() / 16777216.0
+}
+
+@inline(always)
+fn load(field: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(field, at) }
+
+@inline(always)
+fn put(mut to: [f32], at: u64, what: simd<f32, 4>) { std.simd.f32x4.store_slice(what, mut to, at) }
+
+fn clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// Starts bubble `i`: `fade` is how much it loses per second, `pan` goes from -1 on the left to 1 on the right.
+@overflow(wrap)
+fn start(mut bubbles: [f32], i: u64, pitch: f32, fade: f32, loud: f32, pan: f32, rate: f32) {
+    let at = i / 4 * RING + i % 4
+    let keep = std.f32.exp(-fade / rate)
+    let turn = TURN * pitch / rate
+    let side = clamp(pan, -1.0, 1.0) * 0.5
+    bubbles[at] = 1.0
+    bubbles[at + 4] = 0.0
+    bubbles[at + 8] = keep * std.f32.cos(turn)
+    bubbles[at + 12] = keep * std.f32.sin(turn)
+    bubbles[at + 16] = loud * (0.5 - side).sqrt()
+    bubbles[at + 20] = loud * (0.5 + side).sqrt()
+    bubbles[at + 24] = turn * fade * 0.08 * 128.0 / rate
+}
+
+/// Adds all bubbles to `left` and `right`.
+@overflow(wrap)
+fn ring(mut bubbles: [f32], mut left: [f32], mut right: [f32]) {
+    let at: u64 = 0
+    while at + RING <= bubbles.len() {
+        let x = load(bubbles, at)
+        let y = load(bubbles, at + 4)
+        // One that can no longer be heard is over, or its pitch would rise for ever.
+        let more = std.simd.f32x4.select(x * x + y * y > std.simd.f32x4.splat(0.00000001), load(bubbles, at + 24), std.simd.f32x4.splat(0.0))
+        let alive = std.simd.f32x4.select(x * x + y * y > std.simd.f32x4.splat(0.00000001), std.simd.f32x4.splat(1.0), std.simd.f32x4.splat(0.0))
+        x = x * alive
+        y = y * alive
+        let hold = std.simd.f32x4.splat(1.0) - more * more * std.simd.f32x4.splat(0.5)
+        let c = (load(bubbles, at + 8) - load(bubbles, at + 12) * more) * hold
+        let s = (load(bubbles, at + 12) + load(bubbles, at + 8) * more) * hold
+        let l = load(bubbles, at + 16)
+        let r = load(bubbles, at + 20)
+        for i in 0..left.len() {
+            left[i] += std.simd.f32x4.reduce_add(y * l)
+            right[i] += std.simd.f32x4.reduce_add(y * r)
+            let turned = x * c - y * s
+            y = x * s + y * c
+            x = turned
+        }
+        put(mut bubbles, at, x)
+        put(mut bubbles, at + 4, y)
+        put(mut bubbles, at + 8, c)
+        put(mut bubbles, at + 12, s)
+        put(mut bubbles, at + 24, more)
+        at += RING
+    }
+}
+
+/// One block of sound. `news` says what happens in the cell, each from 0 to about 1: how hard blood is stopped, where
+/// that is from -1 to 1, how deep the ball is in it, where the ball is, how bright it is, how much blood falls through
+/// the air, and how fast the ball is. `drops` holds what has just landed, four numbers each: where from -1 to 1, its
+/// radius in metres, its speed in metres per second, and how near the glass it is from 0 to 1. `mind` is what it
+/// remembers from block to block, 64 numbers.
+@export("sound_play") @overflow(wrap)
+pub fn play(mut bubbles: [f32], mut lines: [f32], mut mind: [f32], news: [f32], drops: [f32], mut left: [f32], mut right: [f32], seed: u32, rate: f32) {
+    let many = bubbles.len() / RING * 4
+    let count = left.len()
+    let time = count.to_f32() / rate
+    let next = mind[0].to_u64()
+    let s = seed * 4096u32
+    left.fill(0.0)
+    right.fill(0.0)
+
+    // While the ball stirs fast, its splashes are what one hears and not the weight of the blood.
+    let deep = clamp(news[2], 0.0, 1.0)
+    let pace = clamp(news[6], 0.0, 1.6)
+    let busy = deep * std.f32.min(pace, 1.0)
+    let follow: f32 = if busy > mind[27] { 0.03 } else { 0.4 }
+    mind[27] += (busy - mind[27]) * (1.0 - std.f32.exp(-time / follow))
+    let wild = mind[27]
+
+    // Blood that is stopped by the floor, the pool or the logo draws in air. Thick blood makes few small bubbles.
+    // Little blood is louder than its share.
+    let hit = std.f32.pow(clamp(news[0], 0.0, 1.5), 0.7) * (1.0 - 0.55 * wild)
+    let born = hit * 420.0 * time + random(s)
+    for i in 0..std.f32.min(born, 12.0).to_u64() {
+        let k = s + 16u32 + i.to_u32() * 8u32
+        let u = random(k)
+        let radius = 0.003 + (0.029 - 0.022 * wild) * u * u * u
+        let sign = if random(k + 1u32) < 0.5 { -1.0 } else { 1.0 }
+        let loud = sign * 0.055 * (radius / 0.01).sqrt() * (0.25 + 0.75 * random(k + 2u32)) * (0.5 + 0.5 * hit)
+        let fade = (0.13 / radius + 0.0072 / (radius * radius.sqrt())) * 1.9
+        start(mut bubbles, next % many, 3.0 / radius, fade, loud, news[1] + (random(k + 3u32) - 0.5) * 0.9, rate)
+        next += 1
+    }
+    // The ball splashes when it gets faster and when it goes in. What it does at an even pace is only a gurgle.
+    let push = std.f32.max(pace - mind[21], 0.0) * deep
+    let into = std.f32.max(deep - mind[22], 0.0) * pace
+    mind[21] += (pace - mind[21]) * (1.0 - std.f32.exp(-time / 0.14))
+    mind[22] += (deep - mind[22]) * (1.0 - std.f32.exp(-time / 0.09))
+    let was = mind[23] * std.f32.exp(-time / 0.13)
+    let crown = std.f32.max(was, clamp(push * 1.3 + into * 1.6, 0.0, 1.0))
+    mind[23] = crown
+    let stir = crown + 0.22 * deep * pace
+    let torn = (crown * crown * 260.0 + deep * pace * 60.0) * time + random(s + 1u32)
+    for i in 0..std.f32.min(torn, 8.0).to_u64() {
+        let k = s + 128u32 + i.to_u32() * 8u32
+        let u = random(k)
+        let radius = 0.0016 + 0.0084 * u * u
+        let sign = if random(k + 1u32) < 0.5 { -1.0 } else { 1.0 }
+        let loud = sign * 0.13 * (radius / 0.005).sqrt() * (0.2 + 0.8 * random(k + 2u32)) * std.f32.min(0.35 + stir, 1.0)
+        let fade = (0.13 / radius + 0.0072 / (radius * radius.sqrt())) * 1.2
+        start(mut bubbles, next % many, 3.0 / radius, fade, loud, news[3] + (random(k + 3u32) - 0.5) * 0.7, rate)
+        next += 1
+    }
+    // One big bubble closes behind it with every splash.
+    mind[24] -= time
+    if crown > 0.3 && crown > was + 0.02 && mind[24] <= 0.0 {
+        start(mut bubbles, next % many, 210.0 + 130.0 * random(s + 3u32), 19.0, 0.11 * crown, news[3], rate)
+        next += 1
+        mind[24] = 0.16
+    }
+    // A drop on concrete: a short, wet tick of three tones, and a dull one below if it is large.
+    let spit: f32 = 0.0
+    let at: u64 = 0
+    while at + 4 <= drops.len() {
+        let k = s + 256u32 + at.to_u32() * 4u32
+        let size = clamp(drops[at + 1] / 0.014, 0.1, 1.0)
+        let force = clamp(drops[at + 2] / 6.0, 0.05, 1.2) * (0.4 + 0.6 * drops[at + 3])
+        let loud = 0.05 * size * force
+        for i in 0..3 {
+            let pitch = (1900.0 - 1200.0 * size) * (0.6 + 0.9 * random(k + i.to_u32()))
+            let sign = if random(k + 4u32 + i.to_u32()) < 0.5 { -1.0 } else { 1.0 }
+            start(mut bubbles, next % many, pitch, 150.0 + 170.0 * random(k + 8u32 + i.to_u32()), loud * sign, drops[at], rate)
+            next += 1
+        }
+        if size > 0.35 {
+            start(mut bubbles, next % many, 420.0 - 220.0 * size, 45.0, loud * 1.6, drops[at], rate)
+            next += 1
+        }
+        spit += loud
+        at += 4
+    }
+    mind[0] = (next % many).to_f32()
+    ring(mut bubbles, mut left, mut right)
+
+    let fall = clamp(news[5], 0.0, 1.0)
+    let glow = clamp(news[4], 0.0, 1.0)
+    let near = 1.0 - std.f32.exp(-1.0 / (0.03 * rate))
+    let slow = 1.0 - std.f32.exp(-1.0 / (0.25 * rate))
+
+    let k60 = low(60.0, rate)
+    let k14 = low(14.0, rate)
+    let k250 = low(250.0, rate)
+    let k1500 = low(1500.0, rate)
+    let k500 = low(500.0, rate)
+    let k2000 = low(2000.0, rate)
+    let k800 = low(800.0, rate)
+    let k900 = low(900.0, rate)
+    let k3500 = low(3500.0, rate)
+    let hum = TURN * 100.0 / rate
+    let hum_c = std.f32.cos(hum)
+    let hum_s = std.f32.sin(hum)
+    if mind[1] == 0.0 && mind[2] == 0.0 { mind[1] = 1.0 }
+    mind[20] += spit
+    let spit_fade = std.f32.exp(-170.0 / rate)
+    let write = mind[3].to_u64()
+    let dice = (seed * 2654435761u32) | 1u32
+    let lengths: [u64; 8] = [1103, 1327, 1559, 1801, 2083, 2411, 2753, 3109]
+    let taps: [u64; 6] = [311, 437, 569, 733, 947, 1163]
+    for i in 0..count {
+        dice = dice * 1664525u32 + 1013904223u32
+        let a = (dice >> 8u32).to_f32() / 8388608.0 - 1.0
+        dice = dice * 1664525u32 + 1013904223u32
+        let b = (dice >> 8u32).to_f32() / 8388608.0 - 1.0
+        // How loud each noise is follows the news without jumps.
+        mind[4] += (hit - mind[4]) * near
+        mind[5] += (stir - mind[5]) * near
+        mind[6] += (glow - mind[6]) * slow
+        mind[7] += (fall - mind[7]) * slow
+        mind[20] *= spit_fade
+
+        // The weight of the stream: deep noise, a little apart on both sides.
+        mind[8] += (a - mind[8]) * k800
+        mind[9] += (mind[8] - mind[9]) * k800
+        mind[10] += (b - mind[10]) * k800
+        mind[11] += (mind[10] - mind[11]) * k800
+        mind[12] += (mind[9] - mind[12]) * k60
+        mind[13] += (mind[11] - mind[13]) * k60
+        let body = mind[4].sqrt() * 0.42 * (1.0 - 0.75 * wild)
+        // Blood that falls through the air hisses softly.
+        mind[14] += (a - mind[14]) * k3500
+        mind[15] += (mind[14] - mind[15]) * k900
+        let hiss = (mind[14] - mind[15]) * (mind[7] * 0.027 + mind[20] * 0.42)
+        // Around the ball the surface tears: not one even noise, it comes in bursts.
+        mind[16] += (b - mind[16]) * k2000
+        mind[17] += (mind[16] - mind[17]) * k500
+        mind[25] += (a - mind[25]) * k14
+        mind[26] += (mind[25] - mind[26]) * k14
+        let wave = (mind[16] - mind[17]) * mind[5] * mind[5] * std.f32.min(mind[26].abs() * 34.0, 1.6) * 0.17
+        // The lamp hums like a transformer, and the cell is never quite silent.
+        let x = mind[1] * hum_c - mind[2] * hum_s
+        let y = mind[1] * hum_s + mind[2] * hum_c
+        mind[1] = x
+        mind[2] = y
+        let buzz = (y + 1.1 * x * y + 0.5 * y * (3.0 - 4.0 * y * y)) * mind[6] * 0.0045
+        mind[18] += (a - mind[18]) * k60
+        mind[19] += (mind[18] - mind[19]) * k60
+        let room = mind[19] * 0.16
+
+        let l = left[i] + (mind[9] - mind[12]) * body + hiss + wave + buzz * 0.8 + room
+        let r = right[i] + (mind[11] - mind[13]) * body + hiss * 0.8 + wave + buzz + room
+
+        // The echo: a few first reflections, then eight lines that feed each other and lose their high tones. It gets
+        // hardly any low ones, or the cell would boom.
+        mind[28] += (l - mind[28]) * k250
+        mind[29] += (r - mind[29]) * k250
+        let dry = (l + r - (mind[28] + mind[29]) * 0.85) * 0.5
+        lines[8 * LINE + write] = dry
+        let sum: f32 = 0.0
+        let first_l: f32 = 0.0
+        let first_r: f32 = 0.0
+        for t in 0..6 {
+            let heard = lines[8 * LINE + ((write + LINE - taps[t]) & (LINE - 1))] * (0.26 - 0.03 * t.to_f32())
+            if t % 2 == 0 { first_l += heard } else { first_r += heard }
+        }
+        for n in 0..8 {
+            let came = lines[n * LINE + ((write + LINE - lengths[n]) & (LINE - 1))]
+            mind[32 + n] += (came - mind[32 + n]) * 0.55
+            mind[40 + n] = mind[32 + n] * mind[48 + n]
+            sum += mind[40 + n]
+        }
+        let late_l: f32 = 0.0
+        let late_r: f32 = 0.0
+        for n in 0..8 {
+            let sign = if n % 4 < 2 { 1.0 } else { -1.0 }
+            lines[n * LINE + write] = dry * sign * 0.35 + mind[40 + n] - sum * 0.25
+            if n % 2 == 0 { late_l += mind[40 + n] * sign } else { late_r += mind[40 + n] * sign }
+        }
+        write = (write + 1) & (LINE - 1)
+        // Without high tones it all sounds as if under water, and small loudspeakers make a rumble of the low ones.
+        let whole_l = l - mind[28] * 0.45 + first_l + late_l * 0.38
+        let whole_r = r - mind[29] * 0.45 + first_r + late_r * 0.38
+        mind[30] += (whole_l - mind[30]) * k1500
+        mind[31] += (whole_r - mind[31]) * k1500
+        left[i] = loudest(whole_l * 2.2 - mind[30] * 0.85)
+        right[i] = loudest(whole_r * 2.2 - mind[31] * 0.85)
+    }
+    mind[3] = write.to_f32()
+}
+
+/// How fast a filter follows that lets through what is lower than `hz`.
+fn low(hz: f32, rate: f32) -> f32 { 1.0 - std.f32.exp(-TURN * hz / rate) }
+
+/// Never louder than 1, and soft on the way there.
+@inline(always)
+fn loudest(x: f32) -> f32 {
+    let y = clamp(x, -3.0, 3.0)
+    y * (27.0 + y * y) / (27.0 + 9.0 * y * y)
+}
+
+/// Sets how long the echo of the cell lasts, in seconds. Call it once.
+@export("sound_echo") @overflow(wrap)
+pub fn echo(mut mind: [f32], seconds: f32, rate: f32) {
+    let lengths: [u64; 8] = [1103, 1327, 1559, 1801, 2083, 2411, 2753, 3109]
+    for n in 0..8 { mind[48 + n] = std.f32.exp(-6.9 * lengths[n].to_f32() / (seconds * rate)) }
+}
+
+/// Names every export, which keeps them all in the module. The host never calls it.
+@export("sound_root")
+pub fn root(mut a: [f32], mut b: [f32], mut c: [f32], d: [f32], e: [f32], mut f: [f32], mut g: [f32]) -> u32 {
+    play(mut a, mut b, mut c, d, e, mut f, mut g, 0u32, 48000.0)
+    echo(mut c, 2.0, 48000.0)
+    0u32
+}

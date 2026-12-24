@@ -1161,6 +1161,37 @@ pub fn burst(parts: [f32], shock: [f32], mut drops: [f32], count: u32, cell: f32
     (to / DROP).to_u32()
 }
 
+/// What there is to hear in this step. `out` gets how hard blood is stopped, in metres per second and particles: all of it,
+/// the same times x, and what is stopped within `reach` of the ball at (bx, by) as the visitor sees it. Then how many
+/// particles fall through the air, and how many are around the ball.
+@export("bath_hear") @overflow(wrap)
+pub fn hear(parts: [f32], shock: [f32], mut out: [f32], cell: f32, bx: f32, by: f32, reach: f32) {
+    let force = wide(0.0)
+    let aside = wide(0.0)
+    let near = wide(0.0)
+    let falls = wide(0.0)
+    let around = wide(0.0)
+    let at: u64 = 0
+    while at + FOUR <= parts.len() {
+        let p = take(parts[at..at + FOUR])
+        let change = std.simd.f32x4.max(std.simd.f32x4.sqrt(load(shock, at / 8)) * wide(cell) - wide(0.6), wide(0.0))
+        let x = p.x - wide(bx)
+        let y = p.y - wide(by)
+        force = force + change
+        aside = aside + change * p.x
+        let close = x * x + y * y < wide(reach * reach)
+        near = near + pick(close, change, wide(0.0))
+        around = around + pick(close, wide(1.0), wide(0.0))
+        falls = falls + pick((p.vy < wide(-2.0 / cell)) & (p.around < wide(0.4)), wide(1.0), wide(0.0))
+        at += FOUR
+    }
+    out[0] = std.simd.f32x4.reduce_add(force)
+    out[1] = std.simd.f32x4.reduce_add(aside)
+    out[2] = std.simd.f32x4.reduce_add(near)
+    out[3] = std.simd.f32x4.reduce_add(falls)
+    out[4] = std.simd.f32x4.reduce_add(around)
+}
+
 /// Moves the drops. One that hits a wall, the floor, the ceiling or the logo goes to `spots` as it was when it got
 /// there. One that falls into blood, or reaches the glass or the walls of the shaft, is gone. So is one that lands where blood
 /// has been in the last minute, nobody would see it there. `wet` keeps track of that.
@@ -1258,6 +1289,7 @@ pub fn root(flag: u32) -> u32 {
     to_grid(parts, open, au, av, aw, mut u, mut v, mut w, mut full, mut more, mut flow, mut blood, 0u32, 0u32, 0u32)
     to_particles(mut parts, u, v, w, full, mut more, 0u32, 0u32, 0u32, 0.0, 0.0)
     burst(parts, more, mut flow, 0u32, 1.0, 0.0, 0.0, 0u32)
+    hear(parts, more, mut flow, 1.0, 0.0, 0.0, 1.0)
     fly(mut more, mut flow, full, mut blood, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     ball(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     drag(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)

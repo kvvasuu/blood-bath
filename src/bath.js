@@ -15,13 +15,14 @@ const RUSH = { ...POUR, radius: .23, speed: 3.3 }   // the showcase has no time 
 
 const module = fetch(wasm).then(r => r.arrayBuffer()).then(b => WebAssembly.compile(b))
 addEventListener('unhandledrejection', e => setTimeout(() => { throw e.reason }))   // the page only hears of errors outside promises
-let ball = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
+let ball = null, ear = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
 // Timers wait at least 4 ms, and with many particles there is no time for that. A message to itself comes at once.
 const { port1, port2 } = new MessageChannel()
 port1.onmessage = tick
 
 onmessage = async ({ data }) => {
   if ('ball' in data) { ball = data.ball; return }
+  if ('ear' in data) { ear = data.ear; return }   // the audio thread listens at the other end
   if (data.buffer) {
     spare.push(data.buffer)
     if (waiting) { waiting = false; due = performance.now(); tick() }
@@ -61,7 +62,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
   const [open, au, av, aw, open1, au1, av1, aw1, moved, full, density, flow] = Array.from({ length: 12 }, () => alloc(length))
   const [u, v, w] = [0, 1, 2].map(() => alloc(faces))
   const push = alloc(half), blood = alloc(half), list = alloc(blocks * 3), block = alloc(blocks * 28)
-  const shock = alloc(particles), spray = alloc(DROPS * 8), spots = alloc(LANDED * 8), wet = alloc(length)
+  const shock = alloc(particles), spray = alloc(DROPS * 8), spots = alloc(LANDED * 8), wet = alloc(length), heard = alloc(8)
   new Float32Array(wasm.memory.buffer, boxes, BOXES.length * 4).set(BOXES.flat())
   const [left, right] = [-1, 1].map(side => n[0] / 2 + (hatch.x + side * hatch.width) / cell[0])
   const [back, front] = [-1, 1].map(side => n[2] / 2 + (hatch.z + side * hatch.depth) / cell[2])
@@ -75,7 +76,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
   // Smaller cells smooth the flow less. This makes up for it, so blood is as thick with any number of particles.
   const flip = 1 - (1 - FLIP) * (particles / 20000 * VOLUME / volume) ** (2 / 3)
   const limit = particles & ~3
-  let count = 0, owed = 0, steps = 0, held = null, drops = 0, landed = 0, fury = 0
+  let count = 0, owed = 0, steps = 0, held = null, sphere, drops = 0, landed = 0, fury = 0
 
   const toGrid = ([x, y, z]) => [x / cell[0] + n[0] / 2, y / cell[1] + 1, z / cell[2] + n[2] / 2]
   const from = toGrid(eye)
@@ -117,7 +118,8 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
         wasm.bath_pour(parts + count * 32, room * 8, count, n[0] / 2 + x / cell[0], n[2] / 2 + z / cell[2], radius, speed, STEP, n[1], steps * 4096)
         count += room
       }
-      const k = count * 8, sphere = touch(k)
+      const k = count * 8
+      sphere = touch(k)
       if (steps % SORT === 0) {
         wasm.bath_sort(parts, k, sorted, k, scratch, length, ...n);
         [parts, sorted] = [sorted, parts]
@@ -132,6 +134,17 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
       landed += flown >>> 16
       drops = wasm.bath_burst(parts, k, shock, particles, spray, DROPS * 8, flown & 65535, cell[1], 20000 / particles * (ball?.alone ? 1 + (WILD.spray - 1) * fury : 1), STEP, steps * 1000003)
       return count
+    },
+    // What there is to hear in the last step. sound.blood says what the numbers mean, most of them go from 0 to about 1.
+    hear() {
+      const [x, y, , ...speed] = sphere, metres = v => Math.hypot(...v.slice(0, 3)) * cell[0], side = x => (x / n[0] * 2 - 1) * .9
+      wasm.bath_hear(parts, count * 8, shock, particles, heard, 8, cell[1], x, y, ball ? .5 / cell[0] : 0)
+      const [force, aside, near, falls, around] = new Float32Array(wasm.memory.buffer, heard, 8), one = volume / particles
+      const hits = Array.from({ length: landed }, (_, i) => [...new Float32Array(wasm.memory.buffer, spots + i * 32, 8)])
+      return {
+        news: [(force - near) * one / .035, force ? side(aside / force) : 0, Math.min(around * one / .25, 1), side(x), ball?.glow ?? 0, falls * one / .12, metres(speed) / 5],
+        drops: hits.sort((a, b) => b[3] - a[3]).slice(0, 3).map(([x, , z, radius, ...v]) => [side(x), radius, metres(v), z / n[2]]),   // the largest of those that have landed
+      }
     },
     // The particles, then the drops in the air, then those that have landed since the last time.
     copy(buffer) {
@@ -154,6 +167,7 @@ function tick() {
   if (began - due > 100) due = began
   const count = bath.step()
   const ms = performance.now() - began
+  ear?.postMessage(bath.hear())
   const buffer = spare.pop()
   postMessage({ id: bath.id, buffer, count, ...bath.copy(buffer), ms, at: performance.timeOrigin + due }, [buffer])
   due += STEP * 1000

@@ -32,10 +32,11 @@
   label:hover, label:focus-within { opacity: 1; }
   label span { min-width: 6ch; text-align: right; }
   select { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
-  input { width: 9rem; margin: 0; accent-color: #a01210; cursor: pointer; }
+  input { margin: 0; accent-color: #a01210; cursor: pointer; }
+  [type=range] { width: 9rem; }
   button { display: none; }
   .showcase :is(output, form, button) { display: none; }
-  @media (max-width: 1280px) { output { bottom: 2.5rem; } }
+  @media (max-width: 1340px) { output { bottom: 2.5rem; } }
   /* On a phone everything fits below the surface of the blood, and the controls wait behind a button. */
   @media (max-width: 480px), (pointer: coarse) {
     .ready output { opacity: 1; }
@@ -47,7 +48,8 @@
     form { inset: auto 1rem 3.5rem auto; flex-direction: column; align-items: end; padding: 1rem 1.25rem; background: #000c; }
     form:not(:popover-open) { display: none; }
     select { font-size: 16px; }
-    input { width: min(11rem, 40vw); height: 2rem; }
+    [type=range] { width: min(11rem, 40vw); height: 2rem; }
+    [type=checkbox] { width: 1.5rem; height: 1.5rem; }
   }
 
   /* The loader is the logo right where it will stand in the cell and in the same light, with blood running down over it: main.js moves --level from 0 to 1. */
@@ -79,6 +81,7 @@
 <form id="settings" popover>
   <label>upscaler <select><option value="1">off</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
   <label>particles <input type="range" min="10000" max="100000" step="1000" value="20000"><span></span></label>
+  <label>sound <input type="checkbox" checked></label>
 </form>
 <div id="loader" role="img" aria-label="Loading">
   <svg class="logo" viewBox="-429 -912 858 912" preserveAspectRatio="xMidYMax meet">
