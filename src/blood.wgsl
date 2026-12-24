@@ -67,14 +67,14 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let side = scene.tank.x * .5 - abs(here.x);
   let back = here.z + scene.tank.z * .5;
   // Where the logo stands in the pool there is nothing to cling to.
-  film *= max(thin, smoothstep(.45, .6, here.y));
+  film *= max(thin, smoothstep(.45, .6, tall(here)));
   if (min(side, back) < near.w) {
     near = select(vec4f(0, 0, 1, back), vec4f(-sign(here.x), 0, 0, side), side < back);
-    film = smoothstep(1.04, .4, near.w / scene.cell.x) * thin * smoothstep(.1, .3, here.y);
+    film = smoothstep(1.04, .4, near.w / scene.cell.x) * thin * smoothstep(.1, .3, tall(here));
   }
   // Blood that has come to rest low down is a pool, so it spreads out level.
-  let rest = (1. - film) * smoothstep(1., .7, here.y) * smoothstep(16., 6., length(v));
-  let up = normalize(mix(vec3f(0, 1, 0), near.xyz, film) + 1e-5);
+  let rest = (1. - film) * smoothstep(1., .7, tall(here)) * smoothstep(16., 6., length(v));
+  let up = normalize(mix(scene.up, near.xyz, film) + 1e-5);
   let across = normalize(cross(up, vec3f(.3, .5, .8)) + 1e-5);
   let along = cross(up, across);
   let spread = scene.cell.x * (.5 * film + 1.8 * rest);
@@ -167,12 +167,17 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   // A stain runs down slowly and gets thinner on its way. The lower half of its number is how much blood there was, the
   // upper half when it was last touched.
   // Nothing runs down from blood that lies still, or it would never end.
-  let higher = index(at + vec3i(0, 1, 0), size);
+  // It comes from the voxel above. When the phone leans, that is the one beside it in some of the frames.
+  let lean = abs(scene.up);
+  let steps = lean.x + lean.y + lean.z;
+  let turn = fract(scene.frame * .618) * steps;
+  let side = select(select(vec3f(0, 1, 0), vec3f(0, 0, sign(scene.up.z)), turn < lean.x + lean.z), vec3f(sign(scene.up.x), 0, 0), turn < lean.x);
+  let higher = index(at + vec3i(side), size);
   let above = stains[higher];
   let there = unpack2x16float(fine[higher]);
   let feeds = ageOf(above) < RUNS && (there.x < LEVEL * .5 || there.y * FASTEST > there.x * .2);
   let had = coverOf(stains[here]);
-  let more = select(0., max(coverOf(above) * exp(-1.88 / FINER * scene.cell.y) - had, 0.) * min(scene.dt * 3.5 * FINER, 1.), feeds);
+  let more = select(0., max(coverOf(above) * exp(-1.88 / FINER * scene.cell.y) - had, 0.) * min(scene.dt * 3.5 * FINER * steps, 1.), feeds);
   let touches = smoothstep(.3, 3., sharp / LEVEL);
   var stain = vec2f(max(had + more, touches), 0);
   stain.y = min((had * ageOf(stains[here]) + more * ageOf(above)) / max(stain.x, 1e-4), 1. - smoothstep(.15, .45, touches));
@@ -181,7 +186,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
 
   // Smooth where there is much blood, sharp in thin strands and on the logo.
   let p = ((vec3f(at) + .5) / vec3f(size) - vec3f(.5, 0, .5)) * vec3f(scene.tank.x, scene.top, scene.tank.z);
-  let skin = smoothstep(.8, .24, toLogo(p) / scene.cell.x) * smoothstep(.4, .55, p.y);
+  let skin = smoothstep(.8, .24, toLogo(p) / scene.cell.x) * smoothstep(.4, .55, tall(p));
   let sum = max(soft * (1. - skin), sharp * mix(.8, 1., skin));
   // The logarithm of a blurred drop is a round parabola. Interpolated, it stays round, the density itself does not.
   let level = LEVEL * max(1. + .25 * log(max(sum, 1e-6) / LEVEL), 0.);
@@ -200,8 +205,9 @@ fn markAt(at: vec2i) -> vec2f {
 }
 
 const SPREAD = .0009;                     // how far it spreads to the sides on a metre down, in square metres
-const ACROSS = array(0, 0, 0, -1, 1);
-const DOWN = array(-1, 0, 1, 0, 0);
+const AROUND_IT = array(vec2f(0, -1), vec2f(0, 0), vec2f(0, 1), vec2f(-1, 0), vec2f(1, 0));
+// What three pixels in a row give to the one in the middle, when all of it moves on by f of a pixel, up to a half, and spreads.
+fn shares(f: f32, spread: f32) -> vec3f { return vec3f(spread + f * f + f, 2. - 2. * (spread + f * f), spread + f * f - f) * .5; }
 fn wetness(stain: vec2f) -> f32 { return stain.x * pow(max(1. - stain.y, 0.), 3.); }
 @compute @workgroup_size(8, 8) fn mark(@builtin(global_invocation_id) id: vec3u) {
   let size = vec2i(textureDimensions(bakedTurn));
@@ -219,26 +225,34 @@ fn wetness(stain: vec2f) -> f32 { return stain.x * pow(max(1. - stain.y, 0.), 3.
     stain.y = max(stain.y, STILL);
   }
 
-  // It runs down 30 cm in a second. That is seldom a whole number of rows, so it is a part of three. It also spreads to the
-  // sides, that closes narrow gaps, and gets thinner on its way, least in the rivulets.
-  if (abs(place.n.y) < .5) {
+  // It runs down 30 cm in a second, along the wall and slower where that leans. On the screen that is seldom a whole number of
+  // pixels, so it is a part of three. It also spreads to the sides, that closes narrow gaps, and gets thinner on its way, least
+  // in the rivulets.
+  let down = place.n * dot(place.n, scene.up) - scene.up;
+  let steep = length(down);
+  if (steep > .25) {
     let far = scene.dt * .3;
     let pixel = pixelAt(place.p);
-    let way = far / pixel;
+    let ray = place.p - scene.eye;
+    let seen = down.xy - ray.xy * down.z / ray.z;
+    let way = vec2f(seen.x, -seen.y) * far / pixel;
     let f = way - round(way);
     let aside = min(SPREAD * far / (pixel * pixel), .2);
-    let parts = array(.5 * (.5 + f) * (.5 + f), .75 - f * f - 2. * aside, .5 * (.5 - f) * (.5 - f), aside, aside);
+    let y = shares(f.y, .25);
+    let x = shares(f.x, max(2. * aside, abs(f.x)) - f.x * f.x);      // as little as it takes, or its edges would blur
+    let parts = array(y.x, y.y + x.y - 1., y.z, x.x, x.z);
     var comes = vec2f(0);
     for (var i = 0; i < 5; i++) {
-      let start = at + vec2i(ACROSS[i], min(DOWN[i] - i32(round(way)), 0));
-      if (start.y < 0 || start.x < 0 || start.x >= size.x || i32(round(textureLoad(bakedTurn, start, 0).a * 8. - 4.)) != place.code) { continue; }
+      let step = AROUND_IT[i] - round(way);
+      let start = at + select(vec2i(step), vec2i(0), dot(step, way) > 0.);      // nothing comes from below
+      if (any(start < vec2i(0)) || any(start >= size) || i32(round(textureLoad(bakedTurn, start, 0).a * 8. - 4.)) != place.code) { continue; }
       let mark = marksBefore[start.x + start.y * size.x];
       let age = ageOf(mark);
       if (mark == NEW || age > RUNS) { continue; }
       comes += parts[i] * coverOf(mark) * vec2f(1, age);
     }
     let thins = mix(1.5, 8., smoothstep(.35, .65, textureLoad(bakedRuns, at, 0).x));
-    comes = vec2f(comes.x * exp(-thins * far), comes.y / max(comes.x, 1e-4));
+    comes = vec2f(comes.x * exp(-thins * far * steep), comes.y / max(comes.x, 1e-4));
     if (wetness(comes) > wetness(stain)) { stain = comes; }      // over blood that is dry already
   }
 
@@ -480,7 +494,7 @@ struct Lit {
   // Thin blood is bright red, deep blood nearly black, and strong light shines through the edges.
   let deep = depthAlong(p, normalize(ray - n));
   // In the full light of the lamp it is darker than paint would be.
-  let calm = smoothstep(.7, .97, n.y);
+  let calm = smoothstep(.7, .97, dot(n, scene.up));
   let albedo = mix(vec3f(.04, .0005, .0003), vec3f(.06, .0008, .0004), exp(-deep * 15.)) * (1. - .25 * beam(p) * (1. - calm));
   var color = shade(p, Surface(albedo, n, 0., 1., 1., .005 + .032 * exp(-deep * 14.)), v.clip.xy);
   var lit = beam(p);

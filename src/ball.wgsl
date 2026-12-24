@@ -58,7 +58,7 @@ fn shells() -> f32 { return log(1. + length(vec3f(scene.tank.x, scene.top, scene
   // The blood that sticks to it. It runs down in streaks, some faster than others, so the top is clean first.
   let run = RUN * (.3 + 1.4 * noise(ray * vec3f(9., 1.5, 9.) + 40.));
   let touches = smoothstep(LEVEL * .9, LEVEL * 1.15, density(scene.ball.xyz + ray * (scene.size + scene.cell.x * .5)));
-  let smear = max(smearAt(ray + vec3f(0, scene.dt * run, 0)) * (1. - scene.dt * (DRIP + 2. * run * max(ray.y, 0.))), touches);
+  let smear = max(smearAt(ray + scene.up * scene.dt * run) * (1. - scene.dt * (DRIP + 2. * run * max(dot(ray, scene.up), 0.))), touches);
   smears[id.y * size.x + id.x] = smear;
   // It keeps light in, except where there is blood all around anyway: that is counted below.
   let film = exp(-vec3f(3., 5., 6.) * smear * (1. - touches));

@@ -24,6 +24,7 @@ struct Scene {
   ball: vec4f,      // where it is, and how bright it glows
   push: vec3f,      // how fast it moves
   frame: f32,       // counts up to 1024 and starts again
+  up: vec3f,        // away from gravity: it leans when the phone does
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(1) @binding(0) var shadowMap: texture_depth_2d;

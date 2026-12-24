@@ -15,13 +15,14 @@ const RUSH = { ...POUR, radius: .23, speed: 3.3 }   // the showcase has no time 
 
 const module = fetch(wasm).then(r => r.arrayBuffer()).then(b => WebAssembly.compile(b))
 addEventListener('unhandledrejection', e => setTimeout(() => { throw e.reason }))   // the page only hears of errors outside promises
-let ball = null, ear = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
+let ball = null, pull = null, ear = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
 // Timers wait at least 4 ms, and with many particles there is no time for that. A message to itself comes at once.
 const { port1, port2 } = new MessageChannel()
 port1.onmessage = tick
 
 onmessage = async ({ data }) => {
   if ('ball' in data) { ball = data.ball; return }
+  if ('pull' in data) { pull = data.pull; return }   // gravity and what shakes the phone, in m/s²
   if ('ear' in data) { ear = data.ear; return }   // the audio thread listens at the other end
   if (data.buffer) {
     spare.push(data.buffer)
@@ -101,6 +102,15 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
     return [...at, ...speed.map(v => v * slow), ball.radius / cell[0]]
   }
 
+  // Blood lets gravity point straight down. What else pulls is added to the speeds right after that, before the pressure has its say.
+  function lean(k, down) {
+    if (!pull) return
+    const [x, y, z] = [pull[0], pull[1] + down, pull[2]].map((v, i) => v / cell[i] * STEP)
+    const speeds = new Float32Array(wasm.memory.buffer, parts, k), drop = new Float32Array(wasm.memory.buffer, spray, drops * 8)
+    for (let i = 16; i < k; i += 32) for (let j = i; j < i + 4; j++) { speeds[j] += x; speeds[j + 4] += y; speeds[j + 8] += z }
+    for (let i = 4; i < drop.length; i += 8) { drop[i] += x; drop[i + 1] += y; drop[i + 2] += z }
+  }
+
   return {
     id, n, cell,
     shape: () => ({ size: map, distance: new Float32Array(wasm.memory.buffer, shape, area).map(d => d * cell[1]) }),
@@ -126,11 +136,13 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
       }
       wasm.bath_ball(parts, k, ...sphere, BOUNCE)
       wasm.bath_block(open, length, au, length, av, length, aw, length, open1, length, au1, length, av1, length, aw1, length, moved, length, ...n, ...sphere)
-      wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, GRAVITY / cell[1], ...shaft, ...grate)
+      const down = pull ? Math.min(Math.max(-pull[1], 3), 36) : GRAVITY   // it cannot do without any
+      wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, down / cell[1], ...shaft, ...grate)
+      lean(k, down)
       wasm.bath_to_grid(parts, k, open1, length, au1, length, av1, length, aw1, length, u, faces, v, faces, w, faces, full, length, density, length, flow, length, blood, half, ...n)
       wasm.bath_pressure(open1, length, au1, length, av1, length, aw1, length, moved, length, density, length, flow, length, blood, half, u, faces, v, faces, w, faces, push, half, list, blocks * 3, block, blocks * 28, ...n, ROUNDS, STIFFNESS)
       wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, shock, particles, ...n, flip, PULL)
-      const flown = wasm.bath_fly(spray, drops * 8, spots + landed * 32, (LANDED - landed) * 8, full, length, wet, length, shape, area, thick, ...n, STEP, GRAVITY / cell[1], ...shaft)
+      const flown = wasm.bath_fly(spray, drops * 8, spots + landed * 32, (LANDED - landed) * 8, full, length, wet, length, shape, area, thick, ...n, STEP, down / cell[1], ...shaft)
       landed += flown >>> 16
       drops = wasm.bath_burst(parts, k, shock, particles, spray, DROPS * 8, flown & 65535, cell[1], 20000 / particles * (ball?.alone ? 1 + (WILD.spray - 1) * fury : 1), STEP, steps * 1000003)
       return count

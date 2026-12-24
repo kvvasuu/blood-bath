@@ -61,7 +61,7 @@ const particleBuffer = device.createBuffer({ size: MAX_PARTICLES * 32, usage: GP
 // The spray, see spray.wgsl.
 const [dropBuffer, spotBuffer] = [DROPS, SPOTS].map(count => device.createBuffer({ size: count * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }))
 
-const scene = new Float32Array(68)
+const scene = new Float32Array(72)
 const sceneBuffer = device.createBuffer({ size: scene.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
 const shadowMap = device.createTexture({
   size: [1024, 1024], format: 'depth32float',
@@ -413,6 +413,65 @@ function moveBall(dt) {
   scene.set([...at, ball.glow, ...ball.speed], 60)
 }
 
+// ---- tilt: gravity follows the phone ----
+
+const GRAVITY = 12   // m/s², the same as in bath.js
+const LEAN = { gain: 2, side: 60, front: 35, quiet: 1.2 }   // blood leans more than the phone, so nobody has to turn it far. All but gain in degrees
+const SHAKE = { gain: 1.6, quiet: .7, most: 45 }   // in m/s²
+const leans = document.querySelector('#tilt')
+const held = { on: false, side: 0, front: 0, zero: null, sign: 0, steady: null, shake: [0, 0, 0], at: [0, 0] }
+if (!handheld || !window.DeviceMotionEvent) leans.parentElement.remove()
+
+// What the phone feels, with x to the right of the screen, y up and z out of it. Phones do not agree whether that points up or
+// down. But whoever looks at the screen holds it so that gravity pulls down or into it.
+function feel({ accelerationIncludingGravity: all, acceleration: own }) {
+  if (all?.x == null) return
+  const angle = (screen.orientation?.angle ?? 0) * Math.PI / 180, cos = Math.cos(angle), sin = Math.sin(angle)
+  const turned = ({ x, y, z }) => [x * cos - y * sin, x * sin + y * cos, z]
+  const raw = turned(all)
+  held.sign ||= raw[1] + raw[2] > 0 ? -1 : 1
+  const felt = raw.map(v => v * held.sign)
+  held.steady = felt.map((v, i) => held.steady ? held.steady[i] + (v - held.steady[i]) * .1 : v)
+  // A phone without a gyroscope cannot tell a shake from gravity. Gravity is what stays.
+  const shake = own?.x == null ? felt.map((v, i) => v - held.steady[i]) : turned(own).map(v => v * held.sign)
+  const [x, y, z] = felt.map((v, i) => v - shake[i])
+  held.side = Math.atan2(x, Math.hypot(y, z)) * 180 / Math.PI
+  held.front = Math.atan2(-z, -y) * 180 / Math.PI
+  held.zero ??= held.front   // however it is held now, that is upright
+  if (Math.hypot(...shake) > Math.hypot(...held.shake)) held.shake = shake   // between two pictures the hardest one counts
+  held.on = true
+}
+function lean(dt) {
+  const { on, at } = held, limit = (v, most) => Math.min(most, Math.max(-most, v))
+  const past = v => Math.sign(v) * Math.max(0, Math.abs(v) - LEAN.quiet) * LEAN.gain
+  const front = on ? (held.front - held.zero + 540) % 360 - 180 : 0
+  if (on) held.zero += front * (1 - Math.exp(-dt / 20))   // somebody who leans back stays there, and the blood comes back
+  const to = on ? [limit(past(held.side), LEAN.side), limit(past(front) * .7, LEAN.front)] : [0, 0]
+  at.forEach((v, i) => { at[i] = Math.abs(to[i]) + Math.abs(v) < .05 ? 0 : v + (to[i] - v) * (1 - Math.exp(-dt * 14)) })
+  const [side, far] = at.map(v => v * Math.PI / 180), up = [-Math.sin(side), Math.cos(side) * Math.cos(far), Math.cos(side) * Math.sin(far)]
+  const shake = Math.hypot(...held.shake) > SHAKE.quiet ? held.shake.map(v => limit(v * SHAKE.gain, SHAKE.most)) : [0, 0, 0]
+  held.shake = held.shake.map(v => v * Math.exp(-dt * 25))
+  scene.set(up, 68)
+  if (on || at[0] || at[1]) worker.postMessage({ pull: up.map((v, i) => shake[i] - v * GRAVITY) })
+  else if (held.pulls) worker.postMessage({ pull: null })
+  held.pulls = on || at[0] || at[1]
+}
+async function follow() {
+  removeEventListener('devicemotion', feel)
+  Object.assign(held, { on: false, zero: null, sign: 0, steady: null, shake: [0, 0, 0] })
+  if (!leans.checked) return
+  const answer = await Promise.resolve(DeviceMotionEvent.requestPermission?.() ?? 'granted').catch(() => 'denied')
+  if (answer === 'granted') addEventListener('devicemotion', feel)
+  setTimeout(() => { if (!held.on) leans.checked = false }, answer === 'granted' ? 1000 : 0)   // there may be no sensor
+}
+leans.addEventListener('click', follow)
+// With ?tilt in the address it is on from the start. An iPhone has to ask, and only may right after a tap: the first one on the cell.
+if (address.has('tilt') && leans.isConnected) {
+  leans.checked = true
+  if (DeviceMotionEvent.requestPermission) canvas.addEventListener('click', follow, { once: true })
+  else follow()
+}
+
 // ---- sound: Blood makes it on the audio thread, which hears of every step straight from the simulation ----
 
 const audible = document.querySelector('[type=checkbox]')
@@ -646,6 +705,7 @@ function paint(now) {
   scene[39] = lamp(showing ? time + LAMP : now / 1000)
   if (showing) Object.assign(ball, { target: showcase(time, scene[40] / 2 - .2), on: true })
   moveBall(Math.min(scene[43], .05))
+  lean(Math.min(scene[43], .05))
   device.queue.writeBuffer(sceneBuffer, 0, scene)
 
   clock.on = !clock.busy && ++clock.turn % 8 === 0

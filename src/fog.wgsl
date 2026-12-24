@@ -21,6 +21,9 @@ fn flood() -> f32 {
   return scene.count / 5.7 * scene.cell.x * scene.cell.y * scene.cell.z / (scene.tank.x * scene.tank.z);
 }
 
+// How high p is above the floor. When the phone leans, the pool does too, and then this counts as if the floor did.
+fn tall(p: vec3f) -> f32 { return dot(p, scene.up) + flood() * (1. - scene.up.y); }
+
 fn fogDensity(p: vec3f) -> f32 {
   let air = textureSampleLevel(wind, fieldSampler, windCell(p), 0);
   let n = noise((p - air.xyz * .22) * vec3f(2.3, 1.7, 2.3) + vec3f(.06, -.13, .04) * scene.time);
@@ -93,7 +96,7 @@ fn pushAt(at: vec3i, size: vec3i) -> vec4f {
   // Left alone, the fog settles again as a layer that creeps over the floor and rises with the blood.
   let creep = noise(p * vec3f(1.3, 2.2, 1.3) + vec3f(scene.time * .11, scene.time * -.04, 0)) * .65
     + noise(p * vec3f(3.4, 5., 3.4) + vec3f(scene.time * -.16, 0, scene.time * .1)) * .35;
-  let rest = smoothstep(.34, .7, creep) * exp(-max(p.y - flood(), 0.) * 2.2);
+  let rest = smoothstep(.34, .7, creep) * exp(-max(tall(p) - flood(), 0.) * 2.2);
   textureStore(fogOut, at, vec4f(v, mix(air.w, rest, 1. - exp(-dt * .5))));
 }
 
@@ -202,5 +205,5 @@ fn air(color: vec3f, p: vec3f, blood: f32) -> vec3f {
   let next = .5 / vec2f(textureDimensions(fog).xy);
   let sum = (textureSampleLevel(fog, fieldSampler, at + vec3f(next, 0), 0) + textureSampleLevel(fog, fieldSampler, at - vec3f(next, 0), 0)
     + textureSampleLevel(fog, fieldSampler, at + vec3f(next.x, -next.y, 0), 0) + textureSampleLevel(fog, fieldSampler, at + vec3f(-next.x, next.y, 0), 0)) * .25;
-  return mix(color, color * sum.a + sum.rgb, 1. - .7 * blood * smoothstep(.05, .45, p.y - flood()));
+  return mix(color, color * sum.a + sum.rgb, 1. - .7 * blood * smoothstep(.05, .45, tall(p) - flood()));
 }
