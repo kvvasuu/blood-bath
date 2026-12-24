@@ -445,7 +445,25 @@ pub fn ball(mut parts: [f32], x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32,
     }
 }
 
-/// The ball drags blood along, not only what it touches: everything around the ray from the eye through it,
+/// The ball drags blood along, not only what it touches: everything within `reach` of its middle.
+@export("bath_drag") @overflow(wrap)
+pub fn drag(mut parts: [f32], x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, reach: f32, grip: f32) {
+    let at: u64 = 0
+    while at + FOUR <= parts.len() {
+        let p = take(parts[at..at + FOUR])
+        let dx = p.x - wide(x)
+        let dy = p.y - wide(y)
+        let dz = p.z - wide(z)
+        let near = wide(1.0) - (dx * dx + dy * dy + dz * dz) * wide(1.0 / (reach * reach))
+        if (near > wide(0.0)).any() {
+            let w = std.simd.f32x4.max(near, wide(0.0)) * wide(grip)
+            put_speeds(mut parts[at..at + FOUR], blend(p.vx, wide(vx), w), blend(p.vy, wide(vy), w), blend(p.vz, wide(vz), w))
+        }
+        at += FOUR
+    }
+}
+
+/// The same for a visitor, who sees no depth: it drags along everything around the ray from the eye through it,
 /// all the way through the tank. The ray goes from (ax, ay, az) a moment ago to
 /// (bx, by, bz) now, both of length 1. It drags the blood within `radius` along with it.
 @export("bath_stir") @overflow(wrap)
@@ -1242,6 +1260,7 @@ pub fn root(flag: u32) -> u32 {
     burst(parts, more, mut flow, 0u32, 1.0, 0.0, 0.0, 0u32)
     fly(mut more, mut flow, full, mut blood, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     ball(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    drag(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     stir(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
     block(open, au, av, aw, mut u, mut v, mut w, mut full, mut more, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     sort(parts, mut blocks, mut list, 0u32, 0u32, 0u32)

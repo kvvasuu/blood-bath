@@ -1,44 +1,26 @@
-// With ?showcase in the address the ball moves by itself and there is no text.
+// With ?showcase in the address the ball wanders around the logo by itself and there is no text.
 export const PARTICLES = 60000
-export const LAMP = 13.5   // the time of the lamp when the blood starts: it falters just as the ball lights up
-const GLOW = 17.7          // when that is, in seconds since the cell was empty
-// Moments, and places in the picture, from 0 to 1 across and down.
+export const LAMP = 23.5   // the time of the lamp when the blood starts: it falters while the ball is behind the logo
+const PACE = 1.3           // places a second
+// The places that draw the ball, in metres: to the right, up, and towards the glass. 0, 0, 0 is below the middle of the
+// logo. It cuts the corners, so some lie outside the cell.
 const WAY = [
-  [8.8, .5, .04],      // down with the blood
-  [10, .585, .14],     // in the stream above the logo
-  [11.3, .627, .165],
-  [12, .74, .3],       // into the pool, and a few strokes from wall to wall
-  [12.5, .84, .88],
-  [13, .93, .72],
-  [13.5, .66, .9],
-  [14.1, .16, .9],
-  [14.55, .07, .56],
-  [15.1, .2, .88],
-  [15.7, .62, .92],
-  [16.2, .91, .84],
-  [16.6, .94, .56],
-  [17.2, .84, .9],
-  [18.2, .74, .95],    // under the surface it lights up
-  [20.2, .34, .95],
-  [21.2, .19, .88],
-  [22.4, .14, .6],     // and rises
-  [24.2, .13, .3],
-  [26.2, .25, .19],
-  [27.9, .37, .32],
-  [28.9, .385, .468],  // there it stays, on the shoulder of the logo
+  [.35, 1.2, -.66], [.7, 1.9, -.68], [.35, 2.6, -.75], [.05, 2.75, -.1],            // up from behind the logo and over it
+  [-.35, 2.6, .75], [-1.1, 1.8, .8], [-1.7, .7, .75], [-2.4, .8, .8],               // down in front, along the floor to the wall
+  [-2.3, 1.9, .75], [-1.6, 2.5, -.3], [-1, 1.6, -.72], [-.75, .5, -.68],            // up again and down behind it
+  [.1, .4, -.66], [.95, .4, -.68], [2, .5, -.5], [2, .5, .7],                       // low behind its foot and out on the right
+  [1, 1, .85], [.2, 1.6, .85], [-.7, 1.3, .85], [-1.8, .5, .8],                     // through the blood that runs down, and into the pool
+  [-2.9, .18, 0], [0, .4, -1.2], [2.9, .18, 0], [0, .2, 1.2], [-2.9, .3, .3],       // fast around the foot
+  [-2, 1.6, .8], [-1.4, 2.5, .6], [-.4, 2.75, .2], [.6, 2.75, .3],                  // out of it and over the logo
+  [1.7, 2.2, .75], [2.1, 1.3, .8], [1.4, .75, .85], [.3, 1.1, .85],                 // down on the right and past the front
+  [-.5, 1.9, .85], [-1.5, 2, .8], [-2.3, 1.2, .8], [-2.3, 1.7, .6],                 // round the left
+  [-1.7, 2.5, -.3], [-1, 1.8, -.7], [-.4, 1.05, -.66],                              // and behind it, where it began
 ]
 
-export function showcase(t) {
-  const next = WAY.findIndex(([at]) => at > t)
-  if (!next) return { place: null, on: false }
-  if (next < 0) return { place: WAY.at(-1).slice(1), on: true }
-  const [before, from, to, after] = [-2, -1, 0, 1].map(i => WAY[Math.min(Math.max(next + i, 0), WAY.length - 1)])
-  const x = (t - from[0]) / (to[0] - from[0])
-  // A curve through all the places that has no corners.
-  const place = [1, 2].map(i => {
-    const speed = (a, b) => (b[i] - a[i]) / (b[0] - a[0]) * (to[0] - from[0])
-    const go = speed(before, to), come = speed(from, after), way = to[i] - from[i]
-    return from[i] + x * (go + x * (3 * way - 2 * go - come + x * (go + come - 2 * way)))
-  })
-  return { place, on: t > GLOW }
+// Four of them draw it at a time, so it never stops and never jerks. In a narrow cell it stays close to the logo.
+export function showcase(time, room) {
+  const t = time * PACE, i = Math.floor(t), f = t - i
+  const pull = [(1 - f) ** 3, 3 * f ** 3 - 6 * f ** 2 + 4, 1 + 3 * f + 3 * f ** 2 - 3 * f ** 3, f ** 3]
+  const [x, y, z] = [0, 1, 2].map(axis => pull.reduce((sum, share, k) => sum + share / 6 * WAY.at((i + k - 1) % WAY.length)[axis], 0))
+  return [x / (1 + (x / room) ** 4) ** .25, y, z]
 }

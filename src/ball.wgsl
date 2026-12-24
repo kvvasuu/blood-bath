@@ -207,7 +207,7 @@ fn image(miss: f32) -> vec3f {
 struct Ball {
   @builtin(position) clip: vec4f,
   @location(0) p: vec3f,
-  @location(1) @interpolate(flat) seen: f32,      // how much of the ball no blood hides, 0 to 1
+  @location(1) @interpolate(flat) seen: f32,      // how much of the ball neither blood nor the logo hides, 0 to 1
 }
 @vertex fn ballVertex(@builtin(vertex_index) i: u32) -> Ball {
   let to = normalize(scene.eye - scene.ball.xyz);
@@ -226,7 +226,7 @@ struct Ball {
     }
     seen += clear / 5.;
   }
-  return Ball(scene.viewProj * vec4f(p, 1), p, seen);
+  return Ball(scene.viewProj * vec4f(p, 1), p, seen * smoothstep(.75, 1., pastLogo(scene.eye, .004)));
 }
 // The same seen from the light.
 struct Shade {

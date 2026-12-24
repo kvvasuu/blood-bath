@@ -171,6 +171,26 @@ struct Surface {
 fn fieldAt(p: vec3f) -> vec4f {
   return textureSampleLevel(field, fieldSampler, p / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5), 0);
 }
+// The same with cubic curves between the voxels, but not along `straight`. Straight lines are faster, but they give small
+// drops corners and slanting streaks steps.
+fn roundedAt(p: vec3f, straight: vec3f) -> vec4f {
+  let size = vec3f(textureDimensions(field));
+  let at = (p / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5)) * size - .5;
+  let f = fract(at);
+  let middle = 2. / 3. - f * f * (2. - f) * .5;
+  let first = (1. - f) * (1. - f) * (1. - f) / 6. + middle;       // weight of the two voxels before p, in every direction
+  let before = mix(at - f - .5 + middle / first, at + .5, straight) / size;
+  let after = (at - f + 1.5 + f * f * f / 6. / (1. - first)) / size;
+  let low = mix(first, vec3f(1), straight);
+  var sum = vec4f(0);
+  for (var i = 0; i < 8; i++) {
+    let side = vec3<bool>((i & 1) != 0, (i & 2) != 0, (i & 4) != 0);
+    let weight = select(low, 1. - low, side);
+    let share = weight.x * weight.y * weight.z;
+    if (share > 0.) { sum += share * textureSampleLevel(field, fieldSampler, select(before, after, side), 0); }
+  }
+  return sum;
+}
 
 // The nearest point of the logo: the direction away from it, and the distance, negative inside.
 fn nearLogo(p: vec3f) -> vec4f {
@@ -202,26 +222,22 @@ const LIFE = 55.;                         // for how long blood stays on the con
 // as old as the film below them would flicker.
 fn clock() -> f32 { return fract(scene.time / LIFE); }
 fn freshAt(p: vec3f) -> f32 { let stain = fieldAt(p).yw; return stain.x * (1. - clock()) + stain.y; }
-// How much blood has been at p, and how much of its time there is over, both from 0 to 1. The field is coarse: looking a
-// little beside the point gives the stain a ragged edge.
-fn stainAt(p: vec3f, n: vec3f, way: vec4f) -> vec2f {
-  let ragged = way.xyz - .5;
-  let stain = fieldAt(p + n * .02 + (ragged - n * dot(ragged, n)) * .08).yw;
-  return vec2f(stain.x, clock() - stain.y / max(stain.x, 1e-3));
-}
-// On the walls it has run down, here and there a long way.
-fn runDown(way: vec4f) -> vec4f { let far = clamp(way.w - .4, 0., .3); return way + vec4f(0, far * far * 25., 0, 0); }
-// Where the film ends.
-fn filmed(stain: vec2f, way: vec4f) -> f32 { return smoothstep(0., .15, stain.x - way.w * .8); }
+// How much blood has been at p, and how much of its time there is over, both from 0 to 1.
+fn aged(stain: vec2f) -> vec2f { return vec2f(stain.x, clock() - stain.y / max(stain.x, 1e-3)); }
+fn stainAt(p: vec3f, n: vec3f) -> vec2f { return aged(fieldAt(p + n * .02).yw); }
+fn wallStainAt(p: vec3f, n: vec3f) -> vec2f { return aged(roundedAt(p + n * .02, abs(n)).yw); }
+// The film ends where there was hardly enough blood to see it, in its rivulets a little later.
+fn rim(runs: f32) -> f32 { return .1 + .25 * runs; }
+fn filmed(stain: vec2f, runs: f32) -> f32 { return smoothstep(0., .1, stain.x - rim(runs)); }
 // The film it left there. n is the normal of the bare shape.
-fn stained(s: Surface, stain: vec2f, n: vec3f, way: vec4f) -> Surface {
-  let film = filmed(stain, way);
+fn stained(s: Surface, stain: vec2f, n: vec3f, runs: f32) -> Surface {
+  let film = filmed(stain, runs);
   if (film == 0.) { return s; }
   // It dries: first it is red and wet, then brown and dull. And it soaks in: little by little the concrete shows through,
   // last where the rivulets were.
-  let thin = smoothstep(.35, .65, way.w);
+  let thin = smoothstep(.35, .65, runs);
   let dry = smoothstep(.04, .3, stain.y * mix(.8, 1.4, thin));
-  let depth = 5. * pow(1. - stain.y, 3.5) * mix(1.3, .55, thin) * mix(.4, 1., smoothstep(.0, .5, stain.x - way.w * .8));
+  let depth = 5. * pow(1. - stain.y, 3.5) * mix(1.3, .55, thin) * mix(.4, 1., smoothstep(.0, .5, stain.x - rim(runs)));
   let through = exp(-mix(vec3f(1.1, 2.4, 2.7), vec3f(2.2, 2.8, 3.1), dry) * depth);
   let red = mix(mix(vec3f(.042, .0007, .0004), vec3f(.062, .0011, .0006), thin), vec3f(.026, .0032, .0024), dry);
   let hides = 1. - through.r;
@@ -330,14 +346,14 @@ fn bend(n: vec3f, slope: vec3f) -> vec3f {
 struct Baked {
   @location(0) tone: vec4f,       // albedo, and how wet the floor is
   @location(1) turn: vec4f,       // how the relief bends a wall, or which way the logo faces, and which of them it is
-  @location(2) way: vec4f,        // where blood runs: a ragged offset, and the height of its rivulets
+  @location(2) runs: f32,         // the height of the rivulets that blood runs down in
   // The z of the logo, how open the place is, how much light from the hatch the logo leaves it, and the samples of the
   // pixel that the logo covers.
   @location(3) place: vec4f,
 }
 @group(3) @binding(6) var bakedTone: texture_2d<f32>;
 @group(3) @binding(7) var bakedTurn: texture_2d<f32>;
-@group(3) @binding(8) var bakedWay: texture_2d<f32>;
+@group(3) @binding(8) var bakedRuns: texture_2d<f32>;
 @group(3) @binding(13) var bakedPlace: texture_2d<f32>;
 // What the view sees up in the hatch.
 @group(3) @binding(10) var hatchGlow: texture_2d<f32>;
@@ -349,9 +365,8 @@ struct Baked {
 fn kind(n: vec3f) -> f32 { return dot(n, vec3f(1, 2, 3)) / 8. + .5; }
 
 fn bake(p: vec3f, albedo: vec3f, turn: vec4f, wet: f32, place: vec4f) -> Baked {
-  let ragged = vec3f(noise(p * 13.), noise(p * vec3f(9., 4., 9.) + 5.), noise(p * 13. + 9.));
   let runs = fbm(vec3f(p.x * 11., p.y * .9, p.z * 11.) + 40., 3) + (fbm(p * vec3f(34., 12., 34.), 2) - .37) * .3;
-  return Baked(vec4f(sqrt(albedo), wet), turn, vec4f(ragged, (runs + .2) / 1.3), place);
+  return Baked(vec4f(sqrt(albedo), wet), turn, (runs + .2) / 1.3, place);
 }
 const BESIDE = array(vec2i(0), vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1), vec2i(0));
 fn baked(pixel: vec2f, n: vec3f) -> Baked {
@@ -363,7 +378,7 @@ fn baked(pixel: vec2f, n: vec3f) -> Baked {
     turn = textureLoad(bakedTurn, at, 0);
   }
   let tone = textureLoad(bakedTone, at, 0);
-  return Baked(vec4f(tone.rgb * tone.rgb, tone.a), turn * 2. - 1., textureLoad(bakedWay, at, 0), textureLoad(bakedPlace, at, 0));
+  return Baked(vec4f(tone.rgb * tone.rgb, tone.a), turn * 2. - 1., textureLoad(bakedRuns, at, 0).x, textureLoad(bakedPlace, at, 0));
 }
 
 // ---- cell: back, left, right, floor, ceiling ----
@@ -504,7 +519,7 @@ fn wallSurface(p: vec3f, n: vec3f, b: Baked) -> Surface {
   var red = 0.;
   let wall = wallSurface(v.p, v.n, b);
   if (share < 1.) {
-    let s = stained(wall, stainAt(v.p, v.n, runDown(b.way)), v.n, b.way);
+    let s = stained(wall, wallStainAt(v.p, v.n), v.n, b.runs);
     color = shade(v.p, s, v.clip.xy);
     red = bloody(s);
   }
@@ -518,11 +533,11 @@ fn wallSurface(p: vec3f, n: vec3f, b: Baked) -> Surface {
     let p = v.p + ray * up.turn.w / share;
     let far = shaftAt(v.p);
     let clean = Surface(bare, n, .03, wall.open, 1., 0.);
-    var s = stained(clean, stainAt(v.p + ray * far, n, b.way), n, b.way);
+    var s = stained(clean, stainAt(v.p + ray * far, n), n, b.runs);
     if (bar > 0.) {
       let near = v.p + ray * clamp((up.turn.w / share - far * (1. - bar)) / bar, 0., far);
-      let way = vec4f(noise(near * 38.), noise(near * 38. + 5.), noise(near * 38. + 9.), noise(near * 55.));
-      let on = stained(clean, stainAt(near, n, way), n, way);
+      let ragged = vec3f(noise(near * 38.), noise(near * 38. + 5.), noise(near * 38. + 9.)) - .5;
+      let on = stained(clean, stainAt(near + ragged * .08, n), n, noise(near * 55.));
       s = Surface(mix(s.albedo, on.albedo, bar), mix(s.normal, on.normal, bar), mix(s.gloss, on.gloss, bar), wall.open, 1., 0.);
     }
     color = mix(color, dusk(p, s), share);

@@ -18,7 +18,7 @@ const DROPS = 4096, SPOTS = 8192   // drops of the spray in the air, the same as
 const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
 const SAMPLES = 4
 const HATCH_SAMPLES = 128   // for every pixel of the hatch, a few in every frame
-const BARE = ['rgba8unorm', 'rgba8unorm', 'rgba8unorm', 'rgba16float'], HATCH_PICTURE = Array(3).fill('rgba16float')   // what is worked out once
+const BARE = ['rgba8unorm', 'rgba8unorm', 'r8unorm', 'rgba16float'], HATCH_PICTURE = Array(3).fill('rgba16float')   // what is worked out once
 const LIGHT = [130, 130, 64]   // directions around the ball and distances from it, as in ball.wgsl
 const FOG = [96, 48], WIND = .08   // cells from the floor to the ceiling and from the glass to the back wall, and the size of the cells of moving air
 
@@ -351,40 +351,38 @@ canvas.addEventListener('click', e => {
 // With ?showcase in the address it follows a way of its own.
 const address = new URLSearchParams(location.search), showing = address.has('showcase')
 if (showing) document.body.className = 'showcase'
-function direct(t) {
-  const { place, on } = showcase(t)
-  ball.target = place && [(place[0] - .5) * scene[40], (.5 - place[1]) * scene[41]]
-  ball.on = on
-}
 
 const step = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t) }
+// Where the ball is when the pointer is at `target`: behind it and inside the cell.
+function behind(target, near) {
+  const [width, height] = scene.subarray(40)
+  const place = z => target.map((v, i) => {
+    const room = [width, height][i] / 2 - BALL.radius
+    return Math.min(room, Math.max(-room, v * (DEPTH / 2 + EYE_DISTANCE - z) / EYE_DISTANCE)) + i * height / 2
+  })
+  // Under the surface it comes closer to the glass, or the blood would hide it. In front of the logo it makes way.
+  const level = blood.count / 5.7 * scene[48] * scene[49] * scene[50] / (width * DEPTH)
+  let z = BALL.z, [x, y] = place(z)
+  z += (BALL.deep - z) * step(level + .3, level - .05, y)
+  ;[x, y] = place(z)
+  const { size, distance } = logoMap
+  const logo = distance[Math.round((x / scene[48] + scene[44]) * 8) + Math.round((y / scene[49] + 1) * 8) * size[0]]
+  if (logo < near) z = Math.max(z, LOGO_DEPTH / 2 + Math.sqrt(near ** 2 - Math.max(logo, 0) ** 2))
+  return [...place(z), z]
+}
 function moveBall(dt) {
-  const { target, at } = ball, { radius } = BALL, skin = BALL.skin * scene[48], [width, height] = scene.subarray(40)
+  const { target, at } = ball, { radius } = BALL, skin = BALL.skin * scene[48]
   ball.size += ((target ? 1 : 0) - ball.size) * (1 - Math.exp(-dt * 12))
   ball.glow += ((target && ball.on ? 1 : 0) - ball.glow) * (1 - Math.exp(-dt * 9))
   if (target && logoMap) {
-    // It stays behind the pointer and inside the cell.
-    const place = z => target.map((v, i) => {
-      const room = [width, height][i] / 2 - radius
-      return Math.min(room, Math.max(-room, v * (DEPTH / 2 + EYE_DISTANCE - z) / EYE_DISTANCE)) + i * height / 2
-    })
-    // Under the surface it comes closer to the glass, or the blood would hide it. In front of the logo it makes way.
-    const level = blood.count / 5.7 * scene[48] * scene[49] * scene[50] / (width * DEPTH)
-    let z = BALL.z, [x, y] = place(z)
-    z += (BALL.deep - z) * step(level + .3, level - .05, y)
-    ;[x, y] = place(z)
-    const { size, distance } = logoMap, near = radius + skin
-    const logo = distance[Math.round((x / scene[48] + scene[44]) * 8) + Math.round((y / scene[49] + 1) * 8) * size[0]]
-    if (logo < near) z = Math.max(z, LOGO_DEPTH / 2 + Math.sqrt(near ** 2 - Math.max(logo, 0) ** 2))
-    ;[x, y] = place(z)
     const fresh = ball.size < .05, ease = fresh ? 1 : 1 - Math.exp(-dt * 30)
-    ;[x, y, z].forEach((v, i) => {
+    ;(showing ? target : behind(target, radius + skin)).forEach((v, i) => {
       const move = (v - at[i]) * ease
       ball.speed[i] = fresh || !dt ? 0 : move / dt
       at[i] += move
     })
   }
-  worker.postMessage({ ball: target && { at: [...at], radius: (radius + skin) * ball.size } })
+  worker.postMessage({ ball: target && { at: [...at], radius: (radius + skin) * ball.size, alone: showing } })
   scene[57] = radius * ball.size
   scene.set([...at, ball.glow, ...ball.speed], 60)
 }
@@ -579,7 +577,7 @@ function paint(now) {
   // The showcase goes by the time of the simulation, so it stays with the blood on a slow computer.
   const time = blood.time + scene[51]
   scene[39] = lamp(showing ? time + LAMP : now / 1000)
-  if (showing) direct(time)
+  if (showing) Object.assign(ball, { target: showcase(time, scene[40] / 2 - .2), on: true })
   moveBall(Math.min(scene[43], .05))
   device.queue.writeBuffer(sceneBuffer, 0, scene)
 

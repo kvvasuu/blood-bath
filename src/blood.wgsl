@@ -64,6 +64,8 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let thin = smoothstep(.6, .2, around);
   let side = scene.tank.x * .5 - abs(here.x);
   let back = here.z + scene.tank.z * .5;
+  // Where the logo stands in the pool there is nothing to cling to.
+  film *= max(thin, smoothstep(.45, .6, here.y));
   if (min(side, back) < near.w) {
     near = select(vec4f(0, 0, 1, back), vec4f(-sign(here.x), 0, 0, side), side < back);
     film = smoothstep(1.04, .4, near.w / scene.cell.x) * thin * smoothstep(.1, .3, here.y);
@@ -73,20 +75,26 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let up = normalize(mix(vec3f(0, 1, 0), near.xyz, film) + 1e-5);
   let across = normalize(cross(up, vec3f(.3, .5, .8)) + 1e-5);
   let along = cross(up, across);
-  let spread = scene.cell.x * (.5 * film + 1.04 * rest);
+  let spread = scene.cell.x * (.5 * film + 1.8 * rest);
   // Fast blood is drawn out into strands: every particle covers the way of the last few milliseconds.
   // Where there is little of it, it counts for more, or it would drop below LEVEL and vanish in mid air.
   // A single particle in the air is a drop, some are larger than others.
   let alone = smoothstep(.2, .09, around) * smoothstep(.5, 2., length(v * scene.cell));
-  let streak = STREAK * mix(1., .35, alone);
+  // On concrete it leaves an even line, long enough to close the gap between two pictures.
+  let streak = STREAK * mix(1., mix(.35, .67, film), alone);
   let long = length(v * scene.cell) * streak / (scene.cell.x / 4.);
   let weight = mix(1., mix(2.6, mix(1.5, 2.3, fract(spin * 7.)), alone) * max(1., long / 3.4), smoothstep(.4, .12, around));
   let fast = min(length(v * scene.cell) / FASTEST, 1.);
   for (var s = 0; s < STEPS; s++) {
     let turn = spiral(s, STEPS, spin) * spread;
     let back = f32(s) / f32(STEPS - 1);
-    let share = weight * (1.4 - .8 * back) / f32(STEPS);      // drops get a tail
-    let q = world(p - v * back * streak, v) - near.xyz * max(near.w, 0.) * film + across * turn.x + along * turn.y;
+    let share = weight * mix(1.4 - .8 * back, 1., film) / f32(STEPS);      // drops in the air get a tail
+    var q = world(p - v * back * streak, v) - near.xyz * max(near.w, 0.) * film + across * turn.x + along * turn.y;
+    // What would lie behind a wall, in the logo or under the floor is in front of it, or blood would pile up there.
+    q -= 2. * min(near.w * (1. - film) + dot(across * turn.x + along * turn.y, near.xyz), 0.) * near.xyz;
+    let behind = max(abs(q) - vec3f(scene.tank.x, 99., scene.tank.z) * .5, vec3f(0));
+    q -= 2. * behind * sign(q);
+    q.y = abs(q.y);
     let at = (q / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5)) * vec3f(size) - .5;
     let base = vec3i(floor(at));
     let part = fract(at);
@@ -159,7 +167,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let above = stains[index(at + vec3i(0, 1, 0), size)];
   let old = stains[here];
   let had = coverOf(old);
-  let more = max(coverOf(above) * .97 - had, 0.) * min(scene.dt * 14., 1.);
+  let more = max(coverOf(above) * exp(-.47 * scene.cell.y) - had, 0.) * min(scene.dt * 14., 1.);
   let touches = smoothstep(LEVEL * .3, LEVEL * 3., sharp);
   var stain = max(had + more, touches);
   let age = min((had * ageOf(old) + more * ageOf(above)) / max(stain, 1e-4), 1. - smoothstep(.15, .45, touches));
@@ -168,7 +176,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
 
   // Smooth where there is much blood, sharp in thin strands and on the logo.
   let p = ((vec3f(at) + .5) / vec3f(size) - vec3f(.5, 0, .5)) * vec3f(scene.tank.x, scene.top, scene.tank.z);
-  let skin = smoothstep(.8, .24, toLogo(p) / scene.cell.x);
+  let skin = smoothstep(.8, .24, toLogo(p) / scene.cell.x) * smoothstep(.4, .55, p.y);
   let sum = max(soft * (1. - skin), sharp * mix(.8, 1., skin));
   // The logarithm of a blurred drop is a round parabola. Interpolated, it stays round, the density itself does not.
   let level = LEVEL * max(1. + .25 * log(max(sum, 1e-6) / LEVEL), 0.);
@@ -190,23 +198,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
 // On a logarithmic scale: LEVEL is still the surface, blood at rest has 1.3 times as much.
 fn density(p: vec3f) -> f32 { return fieldAt(p).x; }
 
-// The same with cubic curves between the voxels. Straight lines are faster, but they give small drops corners.
-fn rounded(p: vec3f) -> f32 {
-  let size = vec3f(textureDimensions(field));
-  let at = (p / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5)) * size - .5;
-  let f = fract(at);
-  let middle = 2. / 3. - f * f * (2. - f) * .5;
-  let low = (1. - f) * (1. - f) * (1. - f) / 6. + middle;       // weight of the two voxels before p, in every direction
-  let before = (at - f - .5 + middle / low) / size;
-  let after = (at - f + 1.5 + f * f * f / 6. / (1. - low)) / size;
-  var sum = 0.;
-  for (var i = 0; i < 8; i++) {
-    let side = vec3<bool>((i & 1) != 0, (i & 2) != 0, (i & 4) != 0);
-    let weight = select(low, 1. - low, side);
-    sum += weight.x * weight.y * weight.z * textureSampleLevel(field, fieldSampler, select(before, after, side), 0).x;
-  }
-  return sum;
-}
+fn rounded(p: vec3f) -> f32 { return roundedAt(p, vec3f(0)).x; }
 
 fn slope(p: vec3f, e: f32) -> vec3f {
   return vec3f(
@@ -439,7 +431,10 @@ struct Lit {
   // Behind the glass we look into it: light from above gets a little way down.
   color += vec3f(.032, .0005, .0004) * scene.lamp * flat * (.3 + exp(-depthAlong(p + vec3f(0, 0, -.05), vec3f(0, 1, 0)) * 14.));
 
-  color += glow(p, ray);
+  // The logo may hide the ball.
+  var seen = 1.;
+  if (scene.ball.z < 0.) { seen = pastLogo(p, .03); }
+  color += glow(p, ray) * seen;
 
   let bounce = reflect(ray, n);
   // On the outline of a drop the mirror would be a bright line, thinner than a pixel.
@@ -451,10 +446,10 @@ struct Lit {
   let miss = length(cross(to, bounce)) + 9. * step(dot(to, bounce), 0.);
   // Pale concrete mirrored in a red stream looks pink, so only the calm pool mirrors it as it is.
   let tint = mix(vec3f(.8, .35, .3), vec3f(1), calm);
-  color += ((mirror(p, bounce) * tint + LAMP * glint) * (1. - .8 * disk(miss)) + image(miss)) * fresnel;
+  color += ((mirror(p, bounce) * tint + LAMP * glint) * (1. - .8 * disk(miss) * seen) + image(miss) * seen) * fresnel;
 
   // Up the shaft it counts as part of the ceiling. The view grazes it, so a pixel there is a centimetre deep.
-  let seen = start + ray * min(t, roof - .03);
-  let clip = scene.viewProj * vec4f(seen, 1);
-  return Lit(vec4f(develop(air(color, seen, 1.), seen, v.clip.xy).rgb, cover), clip.z / clip.w);
+  let place = start + ray * min(t, roof - .03);
+  let clip = scene.viewProj * vec4f(place, 1);
+  return Lit(vec4f(develop(air(color, place, 1.), place, v.clip.xy).rgb, cover), clip.z / clip.w);
 }

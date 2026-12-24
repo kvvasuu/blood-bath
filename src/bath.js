@@ -88,8 +88,10 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
     held = at
     const speed = at.map((v, i) => (v - old[i]) / STEP), fast = Math.hypot(...speed), slow = Math.min(1, 8 / cell[0] / (fast + 1e-6))
     if (fast * cell[0] > .05) {
-      const start = at.map((v, i) => v + (old[i] - v) * slow)
-      wasm.bath_stir(parts, k, ...from, ...towards(start), ...towards(at), DRAG.radius / cell[0], STEP, Math.min(DRAG.grip, fast * cell[0] * .5))
+      const start = at.map((v, i) => v + (old[i] - v) * slow), reach = DRAG.radius / cell[0], grip = Math.min(DRAG.grip, fast * cell[0] * .5)
+      // A visitor sees no depth, so their ball drags along all that is in front of it and behind it.
+      if (ball.alone) wasm.bath_drag(parts, k, ...at, ...speed.map(v => v * slow), reach, grip)
+      else wasm.bath_stir(parts, k, ...from, ...towards(start), ...towards(at), reach, STEP, grip)
     }
     return [...at, ...speed.map(v => v * slow), ball.radius / cell[0]]
   }
