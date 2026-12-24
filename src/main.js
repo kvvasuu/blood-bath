@@ -15,7 +15,11 @@ const HEIGHT = 3, MIN_WIDTH = 2.6, DEPTH = 2, SHAFT = .625   // metres, the shaf
 const EYE_DISTANCE = 3.4
 const HATCH = [1.15, .62], BARS = { gap: .29, radius: .034, rise: .13 }   // the same as in scene.wgsl
 const MAX_PARTICLES = 200000   // for ?particles= in the address, the slider ends sooner
-const FINER = 4   // voxels of the surface per cell of the simulation
+// The voxels of the surface per cell of the simulation, and the weights that blur it, from the middle to one side. In metres
+// both blur it the same: larger voxels already do some of that by themselves, so the bell is narrower.
+const FINE = { voxels: 4, blur: [.2957, .2247, .0987, .025, .0037], soft: [.3633, .2402, .0695, .0088] }
+const COARSE = { voxels: 3, blur: [.4255, .2409, .0437, .0025, .00005], soft: [.4844, .2318, .0254, .0006] }
+const MANY = 50000   // particles. From here on COARSE is enough: its voxels are no larger than those of FINE with 20,000
 const DROPS = 4096, SPOTS = 8192   // drops of the spray in the air, the same as in bath.js, and spots where some have landed
 const BALL = { radius: .11, skin: .4, z: .3, deep: .64 }   // skin: keeps blood off, in grid cells. z: how far in front it floats, and when it is under
 const SAMPLES = 4
@@ -44,7 +48,11 @@ context.configure({ device, format: canvasFormat, viewFormats: [format] })
 const shapeCode = `const BOX_COUNT = ${BOXES.length};
 const BOXES = array(${BOXES.map(box => `vec4f(${box})`)});
 const LOGO_DEPTH = ${LOGO_DEPTH / 2};`
-const module = device.createShaderModule({ code: [shapeCode, sceneCode, hatchCode, logoCode, bloodCode, ballCode, fogCode, sprayCode].join('\n') })
+const write = ({ voxels, blur, soft }) => device.createShaderModule({ code: [
+  shapeCode, `const FINER = ${voxels}.;`, `const BLUR = array(${blur});`, `const SOFT = array(${soft});`,
+  sceneCode, hatchCode, logoCode, bloodCode, ballCode, fogCode, sprayCode,
+].join('\n') })
+const module = write(FINE)
 
 // ---- resources ----
 
@@ -224,6 +232,7 @@ const status = document.querySelector('output')
 const worker = new Worker(new URL('./bath.js', import.meta.url), { type: 'module' })
 const blood = { id: 0, count: 0, drops: 0, at: 0, ms: 0, time: 0 }
 let logoMap = null   // distance to the outline of the logo, 8 samples per cell
+let surface = null   // FINE or COARSE, and the passes that blur it
 
 worker.onerror = e => {
   console.error('simulation:', e.message)
@@ -243,7 +252,7 @@ worker.onmessage = ({ data }) => {
   if (data.id !== blood.id) return
   if (data.shape) {
     const { n, cell, shape } = data
-    createField(n.map(cells => (cells - 2) * FINER), shape)
+    createField(n.map(cells => (cells - 2) * surface.voxels), shape)
     logoMap = shape
     scene.set([n[0] / 2, 1, n[2] / 2, cell[0] * .4, ...cell], 44)
     scene[56] = (n[1] - 2) * cell[1]
@@ -466,8 +475,10 @@ const shade = (entryPoint, { layouts = [], fragment } = {}) => device.createRend
   primitive: { topology: 'triangle-strip' },
   depthStencil: { format: 'depth32float', depthCompare: 'less', depthWriteEnabled: true },
 })
-const compute = (entryPoints, ...layouts) => entryPoints.map(entryPoint =>
+const computeWith = (module, entryPoints, ...layouts) => entryPoints.map(entryPoint =>
   device.createComputePipelineAsync({ layout: layout(sceneLayout, ...layouts), compute: { module, entryPoint } }))
+const compute = (...passes) => computeWith(module, ...passes)
+const BLURS = ['blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ']
 
 // Light falls on the logo of the loader with the first pipeline that is ready, and blood runs further down with every one.
 let made = 0
@@ -508,11 +519,14 @@ const [
   ...compute(['lightMap'], lightLayout, fieldLayout),
   ...compute(['windPush'], particleLayout, fieldLayout, windLayout),
   ...compute(['windBlow', 'windEven', 'windOdd', 'windFlow'], emptyLayout, fieldLayout, windLayout),
-  ...compute(['splat', 'blurX', 'blurY', 'blurZ', 'softX', 'softY', 'softZ'], splatLayout, fieldLayout),
+  ...compute(['splat', ...BLURS], splatLayout, fieldLayout),
 ])).catch(e => {
   console.error(e)
   fail('This graphics card cannot draw the scene.')
 })
+FINE.passes = blurPipelines
+// Those of COARSE are only made when somebody wants that many particles.
+const passesOf = kind => kind.passes ??= Promise.all(computeWith(write(kind), BLURS, splatLayout, fieldLayout))
 
 // ---- frame ----
 
@@ -578,7 +592,13 @@ function pour() {
   createField([1, 1, 1], { size: [1, 1], distance: [0] })
   logoMap = null
   clearTimeout(restart)
-  restart = setTimeout(() => worker.postMessage({ ...room, particles: slider.valueAsNumber, id: blood.id, rush: showing }), shown ? 200 : 0)
+  restart = setTimeout(async () => {
+    const { id } = blood, particles = slider.valueAsNumber, kind = showing || particles < MANY ? FINE : COARSE
+    const passes = await passesOf(kind)
+    if (id !== blood.id) return   // the slider has moved on in the meantime
+    surface = { voxels: kind.voxels, passes }
+    worker.postMessage({ ...room, particles, id, rush: showing })
+  }, shown ? 200 : 0)
 }
 const slider = document.querySelector('[type=range]')
 const showCount = () => { slider.nextElementSibling.textContent = slider.valueAsNumber.toLocaleString('en') }
@@ -658,7 +678,7 @@ function paint(now) {
     compute.setBindGroup(2, field.solid)
     compute.setPipeline(splatPipeline)
     compute.dispatchWorkgroups(Math.ceil(blood.count / 64))
-    for (const pipeline of blurPipelines) {
+    for (const pipeline of surface.passes) {
       compute.setPipeline(pipeline)
       compute.dispatchWorkgroups(...field.size.map((size, i) => Math.ceil(size / [8, 8, 4][i])))
     }
