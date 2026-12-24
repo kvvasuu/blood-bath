@@ -548,7 +548,7 @@ function pour() {
   createField([1, 1, 1], { size: [1, 1], distance: [0] })
   logoMap = null
   clearTimeout(restart)
-  restart = setTimeout(() => worker.postMessage({ ...room, particles: slider.valueAsNumber, id: blood.id }), shown ? 200 : 0)
+  restart = setTimeout(() => worker.postMessage({ ...room, particles: slider.valueAsNumber, id: blood.id, rush: showing }), shown ? 200 : 0)
 }
 const slider = document.querySelector('input')
 const showCount = () => { slider.nextElementSibling.textContent = slider.valueAsNumber.toLocaleString('en') }

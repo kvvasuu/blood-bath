@@ -8,8 +8,10 @@ const GRAVITY = 12, ROUNDS = 20, STIFFNESS = 12, REST = 8, FINE = 8
 const SORT = 64   // steps
 const DROPS = 4096, LANDED = 512   // drops of the spray in the air, the same as in main.js, and how many of them can land in a step
 const FLIP = .96, PULL = .5   // thicker blood: less FLIP, it is for 20,000 particles; streams that hold together better: more PULL
-const BOUNCE = .35, DRAG = { radius: .34, grip: .7 }   // how hard blood bounces off the ball, and how much of it comes along
+const BOUNCE = .35, DRAG = { radius: .34, grip: .7, top: 8, spray: 1 }   // how hard blood bounces off the ball, how much of it comes along, how fast at most, and how much spray flies
+const WILD = { radius: .26, grip: .8, top: 12, spray: 14 }   // the ball of the showcase hits harder
 const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .17, speed: 2.8, delay: 1 }   // it wanders between right and left, half on the logo, half in front of it
+const RUSH = { ...POUR, radius: .23, speed: 3.3 }   // the showcase has no time to lose
 
 const module = fetch(wasm).then(r => r.arrayBuffer()).then(b => WebAssembly.compile(b))
 addEventListener('unhandledrejection', e => setTimeout(() => { throw e.reason }))   // the page only hears of errors outside promises
@@ -39,7 +41,7 @@ onmessage = async ({ data }) => {
 
 // The cell of the page as a grid with one layer of wall around it. The more particles, the smaller they and the
 // cells of the grid are, so the same volume of blood comes in.
-function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
+function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
   const volume = Math.min(VOLUME, LEVEL * tank[0] * tank[2])   // a narrow cell needs less blood to reach the same level
   const CELL = Math.cbrt(volume * REST / particles)
   const n = tank.map(size => Math.round(size / CELL) + 2)
@@ -69,11 +71,11 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
   wasm.bath_logo(boxes, BOXES.length * 4, shape, area, n[0], n[1], cell[0], cell[1])
   wasm.bath_open(shape, area, thick, open, length, au, length, av, length, aw, length, ...n, ...shaft, ...grate)
 
-  const speed = POUR.speed / cell[1]
+  const source = rush ? RUSH : POUR, speed = source.speed / cell[1]
   // Smaller cells smooth the flow less. This makes up for it, so blood is as thick with any number of particles.
   const flip = 1 - (1 - FLIP) * (particles / 20000 * VOLUME / volume) ** (2 / 3)
   const limit = particles & ~3
-  let count = 0, owed = 0, steps = 0, held = null, drops = 0, landed = 0
+  let count = 0, owed = 0, steps = 0, held = null, drops = 0, landed = 0, fury = 0
 
   const toGrid = ([x, y, z]) => [x / cell[0] + n[0] / 2, y / cell[1] + 1, z / cell[2] + n[2] / 2]
   const from = toGrid(eye)
@@ -86,12 +88,14 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
     if (!ball) { held = null; return [0, 0, 0, 0, 0, 0, 0] }
     const at = toGrid(ball.at), old = held ?? at
     held = at
-    const speed = at.map((v, i) => (v - old[i]) / STEP), fast = Math.hypot(...speed), slow = Math.min(1, 8 / cell[0] / (fast + 1e-6))
+    const { radius, grip, top } = ball.alone ? WILD : DRAG
+    const speed = at.map((v, i) => (v - old[i]) / STEP), fast = Math.hypot(...speed), slow = Math.min(1, top / cell[0] / (fast + 1e-6))
+    fury = Math.max(fury * .96, Math.min(fast * cell[0] / 6, 1))   // blood flies on for a moment after the ball has stopped
     if (fast * cell[0] > .05) {
-      const start = at.map((v, i) => v + (old[i] - v) * slow), reach = DRAG.radius / cell[0], grip = Math.min(DRAG.grip, fast * cell[0] * .5)
+      const start = at.map((v, i) => v + (old[i] - v) * slow), reach = radius / cell[0], hold = Math.min(grip, fast * cell[0] * .5)
       // A visitor sees no depth, so their ball drags along all that is in front of it and behind it.
-      if (ball.alone) wasm.bath_drag(parts, k, ...at, ...speed.map(v => v * slow), reach, grip)
-      else wasm.bath_stir(parts, k, ...from, ...towards(start), ...towards(at), reach, STEP, grip)
+      if (ball.alone) wasm.bath_drag(parts, k, ...at, ...speed.map(v => v * slow), reach, hold)
+      else wasm.bath_stir(parts, k, ...from, ...towards(start), ...towards(at), reach, STEP, hold)
     }
     return [...at, ...speed.map(v => v * slow), ball.radius / cell[0]]
   }
@@ -101,11 +105,11 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
     shape: () => ({ size: map, distance: new Float32Array(wasm.memory.buffer, shape, area).map(d => d * cell[1]) }),
     step() {
       // It starts as a trickle, swells, never runs quite evenly, and dies down at the end.
-      const t = steps++ * STEP - POUR.delay
+      const t = steps++ * STEP - source.delay
       const swell = Math.min(1, .25 + t * .3) * (.8 + .14 * Math.sin(t * 2.3) * Math.sin(t * .9 + 1) + .1 * Math.sin(t * 17) * Math.sin(t * 7.1))
-      const way = .5 + .5 * Math.cos(Math.max(t, 0) * POUR.pace)
-      const x = POUR.left + (POUR.right - POUR.left) * way + .03 * Math.sin(t * 1.3) + .025 * Math.sin(t * 9.7), z = POUR.z + .05 * Math.sin(t * 1.7 + 2) + .025 * Math.sin(t * 12.1)
-      const radius = POUR.radius * swell * Math.min(1, .3 + (limit - count) / limit * 6) / cell[0]
+      const way = .5 + .5 * Math.cos(Math.max(t, 0) * source.pace)
+      const x = source.left + (source.right - source.left) * way + .03 * Math.sin(t * 1.3) + .025 * Math.sin(t * 9.7), z = source.z + .05 * Math.sin(t * 1.7 + 2) + .025 * Math.sin(t * 12.1)
+      const radius = source.radius * swell * Math.min(1, .3 + (limit - count) / limit * 6) / cell[0]
       if (t > 0) owed += REST * Math.PI * radius ** 2 * speed * STEP
       const room = Math.min(owed & ~3, limit - count)   // they come in fours
       if (room) {
@@ -126,7 +130,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles }) {
       wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, shock, particles, ...n, flip, PULL)
       const flown = wasm.bath_fly(spray, drops * 8, spots + landed * 32, (LANDED - landed) * 8, full, length, wet, length, shape, area, thick, ...n, STEP, GRAVITY / cell[1], ...shaft)
       landed += flown >>> 16
-      drops = wasm.bath_burst(parts, k, shock, particles, spray, DROPS * 8, flown & 65535, cell[1], 20000 / particles, STEP, steps * 1000003)
+      drops = wasm.bath_burst(parts, k, shock, particles, spray, DROPS * 8, flown & 65535, cell[1], 20000 / particles * (ball?.alone ? 1 + (WILD.spray - 1) * fury : 1), STEP, steps * 1000003)
       return count
     },
     // The particles, then the drops in the air, then those that have landed since the last time.
