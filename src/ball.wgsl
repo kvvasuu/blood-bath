@@ -1,5 +1,6 @@
 // ---- ball ----
-// A steel ball at the pointer. Blood bounces off it. A click makes it glow, and blood lets only its red light pass.
+// A steel ball at the pointer. Blood bounces off it and sticks to it. A click makes it glow, and blood lets only its red
+// light pass.
 
 const EMBER = vec3f(1., .6, .27);
 const BALL_POWER = 1.;
@@ -20,8 +21,12 @@ fn sunk() -> f32 {
 const WAYS = 128.;                        // directions along each side of the map
 const SHELLS = 64.;                       // distances
 const NEAR = .35;                         // up to this distance from the ball they are close together, in metres
-@group(3) @binding(14) var lightIn: texture_3d<f32>;
+@group(3) @binding(14) var lightIn: texture_3d<f32>;                      // a: how much blood sticks to the ball there
 @group(1) @binding(0) var lightOut: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(1) var<storage, read_write> smears: array<f32>;
+
+const RUN = .16;                          // how fast blood runs down the ball, in radians a second
+const DRIP = .07;                         // how fast it comes off, a second
 
 // The directions around a point as a square from -1 to 1: an octahedron, unfolded.
 fn turned(v: vec2f) -> vec2f { return select(vec2f(-1), vec2f(1), v >= vec2f(0)); }
@@ -33,6 +38,13 @@ fn fold(at: vec2f) -> vec3f {
   let y = 1. - abs(at.x) - abs(at.y);
   return normalize(vec3f(at - turned(at) * max(-y, 0.), y).xzy);
 }
+fn smearAt(way: vec3f) -> f32 {
+  let at = (unfold(way) * .5 + .5) * WAYS + .5;
+  let i = u32(at.y) * u32(WAYS + 2.) + u32(at.x);
+  let f = fract(at);
+  let below = i + u32(WAYS + 2.);
+  return mix(mix(smears[i], smears[i + 1], f.x), mix(smears[below], smears[below + 1], f.x), f.y);
+}
 fn shells() -> f32 { return log(1. + length(vec3f(scene.tank.x, scene.top, scene.tank.z)) / NEAR); }
 
 @compute @workgroup_size(8, 8) fn lightMap(@builtin(global_invocation_id) id: vec3u) {
@@ -43,12 +55,20 @@ fn shells() -> f32 { return log(1. + length(vec3f(scene.tank.x, scene.top, scene
   if (abs(at.x) > 1.) { at = vec2f(turned(at).x * 2. - at.x, -at.y); }
   if (abs(at.y) > 1.) { at = vec2f(-at.x, turned(at).y * 2. - at.y); }
   let ray = fold(at);
+  // The blood that sticks to it. It runs down in streaks, some faster than others, so the top is clean first.
+  let run = RUN * (.3 + 1.4 * noise(ray * vec3f(9., 1.5, 9.) + 40.));
+  let touches = smoothstep(LEVEL * .9, LEVEL * 1.15, density(scene.ball.xyz + ray * (scene.size + scene.cell.x * .5)));
+  let smear = max(smearAt(ray + vec3f(0, scene.dt * run, 0)) * (1. - scene.dt * (DRIP + 2. * run * max(ray.y, 0.))), touches);
+  smears[id.y * size.x + id.x] = smear;
+  // It keeps light in, except where there is blood all around anyway: that is counted below.
+  let film = exp(-vec3f(3., 5., 6.) * smear * (1. - touches));
   let half = scene.tank.xz * .5;
   let grow = shells() / (SHELLS - 1.);
   var blood = 0.;
   var s = 0.;
   for (var z = 0u; z < size.z; z++) {
-    textureStore(lightOut, vec3u(id.xy, z), vec4f(exp(-THICK * blood), 1));
+    textureStore(lightOut, vec3u(id.xy, z), vec4f(film * exp(-THICK * blood), smear));
+    if (scene.ball.w < .01) { return; }
     for (var i = 0; i < 2; i++) {
       let next = NEAR * (exp((f32(z) + f32(i + 1) * .5) * grow) - 1.);
       let q = scene.ball.xyz + ray * (scene.size + (s + next) * .5);
@@ -57,10 +77,12 @@ fn shells() -> f32 { return log(1. + length(vec3f(scene.tank.x, scene.top, scene
     }
   }
 }
+fn inMap(way: vec3f, shell: f32) -> vec4f {
+  return textureSampleLevel(lightIn, fieldSampler, vec3f((unfold(way) * .5 + .5) * WAYS + 1., shell + .5) / vec3f(WAYS + 2., WAYS + 2., SHELLS), 0);
+}
 fn throughBlood(p: vec3f) -> vec3f {
   let way = p - scene.ball.xyz;
-  let shell = log(1. + max(length(way) - scene.size, 0.) / NEAR) / shells() * (SHELLS - 1.);
-  return textureSampleLevel(lightIn, fieldSampler, vec3f((unfold(way) * .5 + .5) * WAYS + 1., shell + .5) / vec3f(WAYS + 2., WAYS + 2., SHELLS), 0).rgb;
+  return inMap(way, log(1. + max(length(way) - scene.size, 0.) / NEAR) / shells() * (SHELLS - 1.)).rgb;
 }
 
 // The shadow of the logo. Only the part of the way that is as deep as the logo counts: seen from the front that is a
@@ -118,6 +140,13 @@ fn ember(miss: f32) -> vec3f {
   return mix(vec3f(1.2, .5, .13), vec3f(2., 1.6, 1.), facing * facing);
 }
 
+// How thick the blood on it is in the direction n, 0 to 1, in streaks down its sides. It lets dark red light through, at
+// its thin edges bright red.
+fn smeared(n: vec3f) -> f32 {
+  return smoothstep(.05, 1., inMap(n, 0.).a * 1.3 - .25 - (noise(n * vec3f(12., 4., 12.)) - .5) * .6 * length(n.xz));
+}
+fn reddened(film: f32) -> vec3f { return exp(-vec3f(2.6, 9., 12.) * film); }
+
 // The ball seen through blood, and the blood around it that glows. There is no blood inside the ball, so half of the
 // samples lie in front of it and half behind it. They crowd where the view passes it closest.
 fn glow(p: vec3f, ray: vec3f) -> vec3f {
@@ -133,6 +162,11 @@ fn glow(p: vec3f, ray: vec3f) -> vec3f {
   // Is there blood on this side of the ball? It keeps a gap free around it, so look a little further out.
   let outside = density(p + ray * (middle - sqrt(max(scene.size * scene.size * 2.6 - miss * miss, 0.))));
   let under = smoothstep(LEVEL * .9, LEVEL * 1.15, outside);
+  var hot = vec3f(0);
+  if (hit > 0.) {
+    let front = p + ray * (middle - sqrt(max(scene.size * scene.size - miss * miss, 0.)));
+    hot = hit * ember(miss) * reddened(smeared(normalize(front - scene.ball.xyz)) * (1. - sunk()));
+  }
   var sum = vec3f(0);
   var through = vec3f(0);
   var blood = 0.;
@@ -141,7 +175,7 @@ fn glow(p: vec3f, ray: vec3f) -> vec3f {
     if (i == 6) {
       sum += under * exp(-THICK * blood) * (leave - enter);
       // Blood blurs what lies in it, so the ball has no sharp rim there.
-      through = hit * smoothstep(scene.size, scene.size * .2, miss) * exp(-vec3f(1.8, 9., 18.) * blood) * ember(miss);
+      through = hot * smoothstep(scene.size, scene.size * .2, miss) * exp(-vec3f(1.8, 9., 18.) * blood);
       edge = miss * tan(leave);
     }
     let turn = select(enter - first, last - leave, i >= 6) / 6.;
@@ -220,17 +254,22 @@ struct Shade {
     let before = room * (f32(i) + .5) / 10.;
     hidden = max(hidden, smoothstep(LEVEL * .7, LEVEL * 1.1, density(scene.eye + ray * (middle - before))) * smoothstep(0., .2, before));
   }
-  let around = EMBER * .4 * exp(-max(miss - scene.size, 0.) * 13.) * smoothstep(scene.size * 2.95, scene.size * 1.5, miss) * scene.ball.w * v.seen * (1. - hidden);
   let front = scene.eye + ray * (middle - sqrt(max(scene.size * scene.size - miss * miss, 0.)));
-  // Cold it is dark, worn steel that mirrors the cell and the blood.
   let n = normalize(front - scene.ball.xyz);
+  let film = smeared(n);
+  let wet = smoothstep(0., .15, film);
+  let red = reddened(film);
+  let around = EMBER * red * .4 * exp(-max(miss - scene.size, 0.) * 13.) * smoothstep(scene.size * 2.95, scene.size * 1.5, miss) * scene.ball.w * v.seen * (1. - hidden);
+  // Cold it is dark, worn steel that mirrors the cell and the blood.
   let worn = smoothstep(.35, .65, fbm(n * 5. + 3., 4));
   let rough = normalize(n + (vec3f(noise(n * 24.), noise(n * 24. + 9.), noise(n * 24. + 21.)) - .5) * .04 * worn);
   let edge = pow(1. - max(dot(n, -ray), 0.), 4.);
-  var steel = shade(front, Surface(vec3f(.05, .047, .045) * (.5 + worn), rough, .25, 1., 1., 0.), v.clip.xy);
-  steel += mirror(front, reflect(ray, rough)) * mix(vec3f(.42, .4, .38) * (1. - .5 * worn), vec3f(.8), edge);
-  let cold = develop(air(steel, front, 0.), front, v.clip.xy).rgb;
-  let body = mix(cold, 1. - exp(-ember(miss) * 1.7), smoothstep(0., .7, scene.ball.w));
+  let skin = normalize(mix(rough, n, wet));
+  let color = mix(vec3f(.05, .047, .045) * (.5 + worn), mix(vec3f(.1, .0016, .001), vec3f(.042, .0007, .0004), film), wet);
+  var steel = shade(front, Surface(color, skin, mix(.25, .07, wet), 1., 1., 0.), v.clip.xy);
+  steel += mirror(front, reflect(ray, skin)) * mix(mix(vec3f(.42, .4, .38) * (1. - .5 * worn), vec3f(.06), wet), vec3f(.8), edge);
+  let cold = develop(air(steel, front, wet), front, v.clip.xy).rgb;
+  let body = mix(cold, 1. - exp(-ember(miss) * red * 1.7), smoothstep(0., .7, scene.ball.w));
   // At its real distance the walls would cut the halo off.
   let clip = scene.viewProj * vec4f(front, 1);
   return Lit(vec4f(mix(around, body, cover), cover), select(0., clip.z / clip.w, cover > 0.));

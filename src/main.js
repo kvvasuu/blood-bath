@@ -79,7 +79,10 @@ const fogLayout = device.createBindGroupLayout({ entries: [
   ...[9, 10, 11, 12, 13].map(binding => ({ binding, visibility: FRAGMENT, texture: { sampleType: 'unfilterable-float' } })),
   { binding: 14, visibility: FRAGMENT, texture: { viewDimension: '3d' } },
 ] })
-const lightLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } }] })
+const lightLayout = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } },
+  { binding: 1, visibility: COMPUTE, buffer: { type: 'storage' } },
+] })
 const concreteLayout = device.createBindGroupLayout({ entries: [6, 7].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })) })
 const reachLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: COMPUTE, storageTexture: { format: 'r32float' } }] })
 const fogPassLayout = device.createBindGroupLayout({ entries: [
@@ -104,9 +107,10 @@ const shadowGroup = device.createBindGroup({ layout: shadowLayout, entries: [
   { binding: 1, resource: device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' }) },
 ] })
 
-// How far the light of the ball gets through the blood, in all directions.
+// How far the light of the ball gets through the blood, in all directions, and how much blood sticks to the ball there.
 const light = device.createTexture({ size: LIGHT, dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }).createView()
-const lightGroup = device.createBindGroup({ layout: lightLayout, entries: [{ binding: 0, resource: light }] })
+const smears = device.createBuffer({ size: LIGHT[0] * LIGHT[1] * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
+const lightGroup = device.createBindGroup({ layout: lightLayout, entries: [{ binding: 0, resource: light }, { binding: 1, resource: { buffer: smears } }] })
 
 // The density of the blood, and the buffers to compute it in.
 const linear = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
@@ -602,6 +606,7 @@ function paint(now) {
 
   fog.turn ^= 1
   encoder.clearBuffer(fog.buffers[0])
+  if (ball.size < .02) encoder.clearBuffer(smears)      // a new ball is clean
   const smoke = encoder.beginComputePass()
   smoke.setBindGroup(0, sceneGroup)
   smoke.setBindGroup(2, field.solid)
@@ -630,7 +635,7 @@ function paint(now) {
     smoke.setPipeline(reachPipeline)
     smoke.dispatchWorkgroups(...reach.blocks.map(blocks => Math.ceil(blocks / 8)))
   }
-  if (ball.glow > .01) {
+  if (ball.size > .02) {
     smoke.setBindGroup(1, lightGroup)
     smoke.setPipeline(lightMapPipeline)
     smoke.dispatchWorkgroups(...LIGHT.slice(0, 2).map(size => Math.ceil(size / 8)))
