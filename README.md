@@ -1,5 +1,7 @@
 # Blood Bath
 
+[![The pmndrs logo, covered in blood, in a flooded concrete cell](public/preview.jpg)](https://kvvasuu.github.io/blood-bath/)
+
 A concrete cell, the [pmndrs](https://github.com/pmndrs) logo, and blood that pours in through the grate until the floor is under.
 
 **[Watch it run](https://kvvasuu.github.io/blood-bath/)** in a browser with WebGPU. Move to stir the blood, click to light the ball, and use the slider to choose between 10,000 and 100,000 particles, or up to 50,000 on a phone. With `?showcase` at the end of the address the ball moves by itself and there is no text. `?particles=150000` goes beyond the slider, up to 200,000, and `?showcase&particles=150000` does both.
