@@ -441,20 +441,47 @@ function feel({ accelerationIncludingGravity: all, acceleration: own }) {
   if (Math.hypot(...shake) > Math.hypot(...held.shake)) held.shake = shake   // between two pictures the hardest one counts
   held.on = true
 }
+
+// On a computer somebody can shake the window. The cell goes with it and the blood stays behind. The glass is the screen, so in
+// the cell that is a matter of metres, and a part of it is plenty. Browsers tell the place late and unevenly, so the cell hangs
+// on the window by a spring that does not swing. It ends as still as it began, and so does the push, or blood would fly off.
+const SHOVE = { gain: .6, spring: 25, quiet: .3, jump: 1.5 }   // jump: metres
+const pane = { at: [0, 0], size: '', behind: [0, 0], speed: [0, 0], given: [0, 0] }
+const limit = (v, most) => Math.min(most, Math.max(-most, v))
+function shoved(dt) {
+  const at = [screenX, -screenY], size = `${innerWidth} ${innerHeight}`
+  const way = at.map((v, i) => (v - pane.at[i]) * scene[41] / innerHeight)
+  // Another size is another cell, and a window that is somewhere else all at once has not been pushed there.
+  const jumps = size !== pane.size || dt >= .1 || Math.hypot(...way) > SHOVE.jump
+  Object.assign(pane, { at, size }, jumps && { behind: [0, 0], speed: [0, 0], given: [0, 0] })
+  if (jumps) return [0, 0, 0]
+  const push = way.map((v, i) => {
+    const behind = pane.behind[i] - v, pull = (pane.speed[i] + SHOVE.spring * behind) * dt, fades = Math.exp(-SHOVE.spring * dt)
+    pane.behind[i] = (behind + pull) * fades
+    pane.speed[i] = (pane.speed[i] - SHOVE.spring * pull) * fades
+    const force = limit((-pane.speed[i] * SHOVE.gain - pane.given[i]) / dt, SHAKE.most)
+    pane.given[i] += force * dt
+    return force
+  })
+  return Math.hypot(...push) > SHOVE.quiet ? [...push, 0] : [0, 0, 0]
+}
+
 function lean(dt) {
-  const { on, at } = held, limit = (v, most) => Math.min(most, Math.max(-most, v))
+  const { on, at } = held
   const past = v => Math.sign(v) * Math.max(0, Math.abs(v) - LEAN.quiet) * LEAN.gain
   const front = on ? (held.front - held.zero + 540) % 360 - 180 : 0
   if (on) held.zero += front * (1 - Math.exp(-dt / 20))   // somebody who leans back stays there, and the blood comes back
   const to = on ? [limit(past(held.side), LEAN.side), limit(past(front) * .7, LEAN.front)] : [0, 0]
   at.forEach((v, i) => { at[i] = Math.abs(to[i]) + Math.abs(v) < .05 ? 0 : v + (to[i] - v) * (1 - Math.exp(-dt * 14)) })
   const [side, far] = at.map(v => v * Math.PI / 180), up = [-Math.sin(side), Math.cos(side) * Math.cos(far), Math.cos(side) * Math.sin(far)]
-  const shake = Math.hypot(...held.shake) > SHAKE.quiet ? held.shake.map(v => limit(v * SHAKE.gain, SHAKE.most)) : [0, 0, 0]
+  let shake = [0, 0, 0]
+  if (!handheld && dt) shake = shoved(dt)
+  else if (Math.hypot(...held.shake) > SHAKE.quiet) shake = held.shake.map(v => limit(v * SHAKE.gain, SHAKE.most))
   held.shake = held.shake.map(v => v * Math.exp(-dt * 25))
   scene.set(up, 68)
-  if (on || at[0] || at[1]) worker.postMessage({ pull: up.map((v, i) => shake[i] - v * GRAVITY) })
-  else if (held.pulls) worker.postMessage({ pull: null })
-  held.pulls = on || at[0] || at[1]
+  const pulls = on || at.some(v => v) || shake.some(v => v)
+  if (pulls || held.pulls) worker.postMessage({ pull: pulls ? up.map((v, i) => shake[i] - v * GRAVITY) : null, dt })
+  held.pulls = pulls
 }
 async function follow() {
   removeEventListener('devicemotion', feel)
@@ -705,7 +732,7 @@ function paint(now) {
   scene[39] = lamp(showing ? time + LAMP : now / 1000)
   if (showing) Object.assign(ball, { target: showcase(time, scene[40] / 2 - .2), on: true })
   moveBall(Math.min(scene[43], .05))
-  lean(Math.min(scene[43], .05))
+  lean(scene[43])
   device.queue.writeBuffer(sceneBuffer, 0, scene)
 
   clock.on = !clock.busy && ++clock.turn % 8 === 0
