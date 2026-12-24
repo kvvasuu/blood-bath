@@ -35,7 +35,7 @@ npm run dev
 
 To try it on a phone in the same network, use `npm run phone`. Browsers only allow WebGPU over https, so the page gets a certificate made on the spot, and the phone warns about it once.
 
-The compiled modules are in the repository, so you only need Blood to change the simulation or the sound. That takes Linux or WSL with Blood 0.0.19, `clang-19` and `lld-19`:
+The compiled modules are in the repository, so you only need Blood to change the simulation or the sound. That takes Linux or WSL with Blood 0.0.22, `clang-19` and `lld-19`:
 
 ```sh
 sh sim/build.sh

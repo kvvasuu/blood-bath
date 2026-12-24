@@ -1,6 +1,6 @@
 #!/bin/sh
 # Compiles the simulation and the sound to ../src/bath.wasm and ../src/sound.wasm.
-# Needs Linux or WSL with Blood 0.0.19, clang-19 and lld-19.
+# Needs Linux or WSL with Blood 0.0.22, clang-19 and lld-19.
 # From Windows: wsl -d Ubuntu-24.04 -u root -- sh sim/build.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

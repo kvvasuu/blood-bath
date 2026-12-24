@@ -604,8 +604,9 @@ fn strike(x: simd<f32, 4>, y: simd<f32, 4>, dx: simd<f32, 4>, dy: simd<f32, 4>, 
 /// the next step on, when the pressure has had its say. Otherwise a pool would drop a little and bounce back all the time.
 /// Where the tank is full, every particle has its own height to rest at within the lowest cell. If they all
 /// lay right on the floor, where the flow is 0, nothing would lift them and the pool would sink into itself.
+/// `gravity` points down. (pull_x, pull_y, pull_z) is what else pulls, when a phone leans or is shaken.
 @export("bath_move") @overflow(wrap)
-pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, roof: f32, left: f32, right: f32, back: f32, front: f32, bar_y: f32, bar: f32, gap: f32, middle: f32) {
+pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, pull_x: f32, pull_y: f32, pull_z: f32, roof: f32, left: f32, right: f32, back: f32, front: f32, bar_y: f32, bar: f32, gap: f32, middle: f32) {
     let g = grid(nx, ny, nz)
     let zero = wide(0.0)
     let one = wide(1.0)
@@ -690,7 +691,9 @@ pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u3
         }
         put_places(mut parts[at..at + FOUR], x, y, z)
         put_speeds(mut parts[at..at + FOUR],
-            pick((x <= lx) | (x >= hx), zero, vx), pick((y <= ground) | (y >= top), zero, vy), pick((z <= lz) | (z >= hz), zero, vz))
+            pick((x <= lx) | (x >= hx), zero, vx) + wide(pull_x * dt),
+            pick((y <= ground) | (y >= top), zero, vy) + wide(pull_y * dt),
+            pick((z <= lz) | (z >= hz), zero, vz) + wide(pull_z * dt))
         at += FOUR
     }
 }
@@ -1197,7 +1200,7 @@ pub fn hear(parts: [f32], shock: [f32], mut out: [f32], cell: f32, bx: f32, by: 
 /// has been in the last minute, nobody would see it there. `wet` keeps track of that.
 /// Returns how many are left, and 65536 for every spot.
 @export("bath_fly") @overflow(wrap)
-pub fn fly(mut drops: [f32], mut spots: [f32], full: [f32], mut wet: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, roof: f32, left: f32, right: f32, back: f32, front: f32) -> u32 {
+pub fn fly(mut drops: [f32], mut spots: [f32], full: [f32], mut wet: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, pull_x: f32, pull_y: f32, pull_z: f32, roof: f32, left: f32, right: f32, back: f32, front: f32) -> u32 {
     let g = grid(nx, ny, nz)
     let side = g.nx.to_f32() - 1.0
     let glass = g.nz.to_f32() - 1.0
@@ -1247,9 +1250,9 @@ pub fn fly(mut drops: [f32], mut spots: [f32], full: [f32], mut wet: [f32], shap
             drops[kept + 1] = y
             drops[kept + 2] = z
             drops[kept + 3] = drops[at + 3]
-            drops[kept + 4] = vx
-            drops[kept + 5] = vy - gravity * dt
-            drops[kept + 6] = vz
+            drops[kept + 4] = vx + pull_x * dt
+            drops[kept + 5] = vy + (pull_y - gravity) * dt
+            drops[kept + 6] = vz + pull_z * dt
             kept += DROP
         } else if !gone && landed + DROP <= spots.len() {
             spots[landed] = x - vx * ago
@@ -1285,12 +1288,12 @@ pub fn root(flag: u32) -> u32 {
     logo(parts, mut shape, 0u32, 0u32, 1.0, 1.0)
     openings(shape, 0.0, mut open, mut au, mut av, mut aw, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     pour(mut parts, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
-    move_particles(mut parts, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    move_particles(mut parts, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     to_grid(parts, open, au, av, aw, mut u, mut v, mut w, mut full, mut more, mut flow, mut blood, 0u32, 0u32, 0u32)
     to_particles(mut parts, u, v, w, full, mut more, 0u32, 0u32, 0u32, 0.0, 0.0)
     burst(parts, more, mut flow, 0u32, 1.0, 0.0, 0.0, 0u32)
     hear(parts, more, mut flow, 1.0, 0.0, 0.0, 1.0)
-    fly(mut more, mut flow, full, mut blood, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    fly(mut more, mut flow, full, mut blood, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     ball(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     drag(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     stir(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
