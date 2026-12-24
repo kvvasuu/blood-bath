@@ -80,12 +80,14 @@ const fogLayout = device.createBindGroupLayout({ entries: [
   ...[6, 7, 8].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })),
   ...[9, 10, 11, 12, 13].map(binding => ({ binding, visibility: FRAGMENT, texture: { sampleType: 'unfilterable-float' } })),
   { binding: 14, visibility: FRAGMENT, texture: { viewDimension: '3d' } },
+  { binding: 15, visibility: FRAGMENT, buffer: { type: 'read-only-storage' } },
 ] })
 const lightLayout = device.createBindGroupLayout({ entries: [
   { binding: 0, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } },
   { binding: 1, visibility: COMPUTE, buffer: { type: 'storage' } },
 ] })
-const concreteLayout = device.createBindGroupLayout({ entries: [6, 7].map(binding => ({ binding, visibility: FRAGMENT, texture: {} })) })
+const concreteLayout = device.createBindGroupLayout({ entries: [6, 7, 13].map(binding => ({ binding, visibility: FRAGMENT | COMPUTE, texture: {} })) })
+const markLayout = device.createBindGroupLayout({ entries: ['read-only-storage', 'storage'].map((type, i) => ({ binding: 10 + i, visibility: COMPUTE, buffer: { type } })) })
 const reachLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: COMPUTE, storageTexture: { format: 'r32float' } }] })
 const fogPassLayout = device.createBindGroupLayout({ entries: [
   { binding: 1, visibility: COMPUTE, texture: { viewDimension: '3d' } },
@@ -163,21 +165,30 @@ let concrete, backdrop
 let reach
 function createConcrete(size) {
   concrete?.textures.forEach(texture => texture.destroy())
+  concrete?.marks.forEach(buffer => buffer.destroy())
   const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
   // The ceiling takes the upper rows of the picture.
   const ceiling = [size[0], Math.ceil(size[1] * DEPTH / (DEPTH + EYE_DISTANCE) / 2)]
   const textures = [...BARE.map(format => ({ size, format })), ...HATCH_PICTURE.map(format => ({ size: ceiling, format }))].map(texture => device.createTexture({ ...texture, usage }))
   const views = textures.map(texture => texture.createView())
+  // The blood on it, this frame's and the last one's. What was there before comes from the field, see `mark`.
+  const marks = [0, 1].map(() => {
+    const buffer = device.createBuffer({ size: size[0] * size[1] * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, mappedAtCreation: true })
+    new Uint32Array(buffer.getMappedRange()).fill(0xffffffff)
+    buffer.unmap()
+    return buffer
+  })
   concrete = {
-    size, textures, views: views.slice(0, 4), hatch: views.slice(4), baked: false, samples: 0,
-    read: device.createBindGroup({ layout: concreteLayout, entries: [6, 7].map((binding, i) => ({ binding, resource: views[i] })) }),
+    size, textures, marks, turn: 0, views: views.slice(0, 4), hatch: views.slice(4), baked: false, samples: 0,
+    read: device.createBindGroup({ layout: concreteLayout, entries: [[6, 0], [7, 1], [13, 3]].map(([binding, i]) => ({ binding, resource: views[i] })) }),
+    mark: [0, 1].map(turn => device.createBindGroup({ layout: markLayout, entries: [1 - turn, turn].map((from, i) => ({ binding: 10 + i, resource: { buffer: marks[from] } })) })),
   }
   reach?.texture.destroy()
   const blocks = size.map(pixels => Math.ceil(pixels / 8))
   const texture = device.createTexture({ size: blocks, format: 'r32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING })
   reach = { blocks, texture, write: device.createBindGroup({ layout: reachLayout, entries: [{ binding: 0, resource: texture.createView() }] }) }
   const seen = [fog.view, ...concrete.views.slice(0, 3), texture.createView(), ...concrete.hatch, concrete.views[3], light]
-  backdrop = device.createBindGroup({ layout: fogLayout, entries: seen.map((resource, i) => ({ binding: i && 5 + i, resource })) })
+  backdrop = marks.map(buffer => device.createBindGroup({ layout: fogLayout, entries: [...seen, { buffer }].map((resource, i) => ({ binding: i && 5 + i, resource })) }))
 }
 function bakeConcrete(encoder) {
   const pass = encoder.beginRenderPass({ colorAttachments: concrete.views.map(view => ({ view, loadOp: 'clear', storeOp: 'store' })) })
@@ -437,7 +448,7 @@ const [
   logoBakePipeline, wallBakePipeline, hatchPipeline,
   logoPipeline, wallPipeline, bloodPipeline, ballPipeline, streakPipeline, spotPipeline,
   shadowPipeline, dropPipeline, ballShadowPipeline,
-  fogLightPipeline, fogSumPipeline, reachPipeline, lightMapPipeline,
+  fogLightPipeline, fogSumPipeline, reachPipeline, markPipeline, lightMapPipeline,
   windPushPipeline, windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline,
   splatPipeline, ...blurPipelines
 ] = await Promise.all(counted([
@@ -459,6 +470,7 @@ const [
   shade('ballShadowVertex', { fragment: 'ballShadowFragment' }),
   ...compute(['fogLight', 'fogSum'], shadowLayout, fieldLayout, fogPassLayout),
   ...compute(['reach'], reachLayout, fieldLayout),
+  ...compute(['mark'], markLayout, fieldLayout, concreteLayout),
   ...compute(['lightMap'], lightLayout, fieldLayout),
   ...compute(['windPush'], particleLayout, fieldLayout, windLayout),
   ...compute(['windBlow', 'windEven', 'windOdd', 'windFlow'], emptyLayout, fieldLayout, windLayout),
@@ -621,6 +633,8 @@ function paint(now) {
   fog.turn ^= 1
   encoder.clearBuffer(fog.buffers[0])
   if (ball.size < .02) encoder.clearBuffer(smears)      // a new ball is clean
+  if (blood.count) concrete.turn ^= 1
+  else concrete.marks.forEach(buffer => encoder.clearBuffer(buffer))
   const smoke = encoder.beginComputePass()
   smoke.setBindGroup(0, sceneGroup)
   smoke.setBindGroup(2, field.solid)
@@ -648,6 +662,10 @@ function paint(now) {
     smoke.setBindGroup(1, reach.write)
     smoke.setPipeline(reachPipeline)
     smoke.dispatchWorkgroups(...reach.blocks.map(blocks => Math.ceil(blocks / 8)))
+    smoke.setBindGroup(1, concrete.mark[concrete.turn])
+    smoke.setBindGroup(3, concrete.read)
+    smoke.setPipeline(markPipeline)
+    smoke.dispatchWorkgroups(...concrete.size.map(pixels => Math.ceil(pixels / 8)))
   }
   if (ball.size > .02) {
     smoke.setBindGroup(1, lightGroup)
@@ -675,7 +693,7 @@ function paint(now) {
   pass.setBindGroup(0, sceneGroup)
   pass.setBindGroup(1, shadowGroup)
   pass.setBindGroup(2, field.read)
-  pass.setBindGroup(3, backdrop)
+  pass.setBindGroup(3, backdrop[concrete.turn])
   pass.setPipeline(logoPipeline)
   pass.draw(14, BOXES.length)
   pass.setPipeline(wallPipeline)

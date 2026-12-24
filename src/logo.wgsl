@@ -99,27 +99,33 @@ fn openAt(p: vec3f, n: vec3f) -> vec2f {
   return bake(p, albedo, vec4f(n * .5 + .5, kind(vec3f(0))), 0., vec4f(p.z, openAt(p, n), f32(seen)));
 }
 
+// Where a pixel sees the concrete, which way it faces there, and whether that is the logo, 0, or a wall, see `kind`.
+struct Place { p: vec3f, n: vec3f, code: i32 }
+fn placeAt(at: vec2i) -> Place {
+  let turn = textureLoad(bakedTurn, at, 0);
+  let code = i32(round(turn.a * 8. - 4.));
+  let start = glass(vec2f(at) + .5);
+  let ray = start - scene.eye;
+  if (code == 0) { return Place(start + ray * (textureLoad(bakedPlace, at, 0).x - start.z) / ray.z, normalize(turn.xyz * 2. - 1.), 0); }
+  let n = select(vec3f(0), vec3f(sign(f32(code))), vec3(abs(code)) == vec3(1, 2, 3));
+  let wall = vec3f(0, scene.tank.y * .5, 0) - n * scene.tank * .5;
+  return Place(scene.eye + ray * dot(n, wall - scene.eye) / dot(n, ray), n, code);
+}
 // What a pixel shows of the bare concrete, and how much blood has been there.
 struct Bare { p: vec3f, n: vec3f, surface: Surface, runs: f32, stain: vec2f }
-fn bareLogo(pixel: vec2f) -> Bare {
-  let b = baked(pixel, vec3f(0));
-  let start = glass(pixel);
-  let p = start + (start - scene.eye) * (b.place.x - start.z) / (start.z - scene.eye.z);
-  let n = normalize(b.turn.xyz);
+fn bareLogo(at: vec2i) -> Bare {
+  let b = baked(at);
+  let place = placeAt(at);
   // Its lower parts still get some light from the hatch by way of the walls.
-  let surface = Surface(b.tone.rgb, n, .03, b.place.y, mix(.35, 1., b.place.z), 0.);
-  return Bare(p, n, surface, b.runs, stainAt(p - n * min(boxes(p), 0.), n));
+  let surface = Surface(b.tone.rgb, place.n, .03, b.place.y, mix(.35, 1., b.place.z), 0.);
+  return Bare(place.p, place.n, surface, b.runs, markAt(at));
 }
 // The logo or a wall, whatever is there.
-fn bareAt(pixel: vec2f) -> Bare {
-  let code = i32(round(textureLoad(bakedTurn, vec2i(pixel), 0).a * 8. - 4.));      // see `kind`
-  if (code == 0) { return bareLogo(pixel); }
-  let n = select(vec3f(0), vec3f(sign(f32(code))), vec3(abs(code)) == vec3(1, 2, 3));
-  let b = baked(pixel, n);
-  let ray = glass(pixel) - scene.eye;
-  let wall = vec3f(0, scene.tank.y * .5, 0) - n * scene.tank * .5;
-  let p = scene.eye + ray * dot(n, wall - scene.eye) / dot(n, ray);
-  return Bare(p, n, wallSurface(p, n, b), b.runs, wallStainAt(p, n));
+fn bareAt(at: vec2i) -> Bare {
+  let place = placeAt(at);
+  if (place.code == 0) { return bareLogo(at); }
+  let b = baked(at);
+  return Bare(place.p, place.n, wallSurface(place.p, place.n, b), b.runs, markAt(at));
 }
 
 struct Cut {
@@ -130,7 +136,7 @@ struct Cut {
 @fragment fn logoFragment(@builtin(position) pixel: vec4f) -> Cut {
   let place = textureLoad(bakedPlace, vec2i(pixel.xy), 0);
   if (place.w == 0.) { discard; }
-  let bare = bareLogo(pixel.xy);
+  let bare = bareLogo(vec2i(pixel.xy));
   let s = stained(bare.surface, bare.stain, bare.n, bare.runs);
   let clip = scene.viewProj * vec4f(bare.p, 1);
   return Cut(develop(air(shade(bare.p, s, pixel.xy), bare.p, bloody(s)), bare.p, pixel.xy), clip.z / clip.w, u32(place.w));

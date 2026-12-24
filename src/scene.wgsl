@@ -225,7 +225,6 @@ fn freshAt(p: vec3f) -> f32 { let stain = fieldAt(p).yw; return stain.x * (1. - 
 // How much blood has been at p, and how much of its time there is over, both from 0 to 1.
 fn aged(stain: vec2f) -> vec2f { return vec2f(stain.x, clock() - stain.y / max(stain.x, 1e-3)); }
 fn stainAt(p: vec3f, n: vec3f) -> vec2f { return aged(fieldAt(p + n * .02).yw); }
-fn wallStainAt(p: vec3f, n: vec3f) -> vec2f { return aged(roundedAt(p + n * .02, abs(n)).yw); }
 // The film ends where there was hardly enough blood to see it, in its rivulets a little later.
 fn rim(runs: f32) -> f32 { return .1 + .25 * runs; }
 fn filmed(stain: vec2f, runs: f32) -> f32 { return smoothstep(0., .1, stain.x - rim(runs)); }
@@ -369,16 +368,15 @@ fn bake(p: vec3f, albedo: vec3f, turn: vec4f, wet: f32, place: vec4f) -> Baked {
   return Baked(vec4f(sqrt(albedo), wet), turn, (runs + .2) / 1.3, place);
 }
 const BESIDE = array(vec2i(0), vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1), vec2i(0));
-fn baked(pixel: vec2f, n: vec3f) -> Baked {
-  // On an edge a pixel shows two surfaces and only one of them is baked. The other one asks the pixels beside it.
+// On an edge a pixel shows two surfaces and only one of them is baked. The other one asks the pixels beside it.
+fn bakedPixel(pixel: vec2f, n: vec3f) -> vec2i {
   var at = vec2i(pixel);
-  var turn = textureLoad(bakedTurn, at, 0);
-  for (var i = 1; i < 6 && abs(turn.a - kind(n)) > .05; i++) {
-    at = vec2i(pixel) + BESIDE[i];
-    turn = textureLoad(bakedTurn, at, 0);
-  }
+  for (var i = 1; i < 6 && abs(textureLoad(bakedTurn, at, 0).a - kind(n)) > .05; i++) { at = vec2i(pixel) + BESIDE[i]; }
+  return at;
+}
+fn baked(at: vec2i) -> Baked {
   let tone = textureLoad(bakedTone, at, 0);
-  return Baked(vec4f(tone.rgb * tone.rgb, tone.a), turn * 2. - 1., textureLoad(bakedRuns, at, 0).x, textureLoad(bakedPlace, at, 0));
+  return Baked(vec4f(tone.rgb * tone.rgb, tone.a), textureLoad(bakedTurn, at, 0) * 2. - 1., textureLoad(bakedRuns, at, 0).x, textureLoad(bakedPlace, at, 0));
 }
 
 // ---- cell: back, left, right, floor, ceiling ----
@@ -508,7 +506,8 @@ fn wallSurface(p: vec3f, n: vec3f, b: Baked) -> Surface {
 }
 
 @fragment fn wallFragment(v: Wall) -> @location(0) vec4f {
-  let b = baked(v.clip.xy, v.n);
+  let pixel = bakedPixel(v.clip.xy, v.n);
+  let b = baked(pixel);
   var up = Traced(vec4f(0), vec4f(0), vec4f(0));
   if (v.n.y < -.5) {
     let at = vec2i(v.clip.xy);
@@ -519,7 +518,7 @@ fn wallSurface(p: vec3f, n: vec3f, b: Baked) -> Surface {
   var red = 0.;
   let wall = wallSurface(v.p, v.n, b);
   if (share < 1.) {
-    let s = stained(wall, wallStainAt(v.p, v.n), v.n, b.runs);
+    let s = stained(wall, markAt(pixel), v.n, b.runs);
     color = shade(v.p, s, v.clip.xy);
     red = bloody(s);
   }

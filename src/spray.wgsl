@@ -65,7 +65,7 @@ struct Spot {
   return Spot(clip, vec4f(place, radius), vec4f(way, age));
 }
 @fragment fn spotFragment(v: Spot) -> @location(0) vec4f {
-  let bare = bareAt(v.clip.xy);
+  let bare = bareAt(vec2i(v.clip.xy));
   // Its shape is where the way of the drop cuts the concrete, with a ragged rim.
   let q = bare.p - v.place.xyz;
   let along = dot(q, v.way.xyz);
