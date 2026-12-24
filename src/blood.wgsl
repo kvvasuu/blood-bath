@@ -19,7 +19,7 @@ struct Four { x: vec4f, y: vec4f, z: vec4f, around: vec4f, vx: vec4f, vy: vec4f,
 @group(1) @binding(4) var<storage, read_write> counted: array<u32>;     // the same, once all are in
 @group(1) @binding(5) var<storage, read_write> workA: array<u32>;
 @group(1) @binding(6) var<storage, read_write> workB: array<u32>;
-@group(1) @binding(7) var<storage, read_write> stains: array<f32>;
+@group(1) @binding(7) var<storage, read_write> stains: array<u32>;
 @group(1) @binding(8) var fieldOut: texture_storage_3d<rgba16float, write>;
 @group(1) @binding(9) var<storage, read_write> fine: array<u32>;
 
@@ -31,6 +31,17 @@ fn world(p: vec3f, v: vec3f) -> vec3f {
   let half = vec2f(scene.tank.x, scene.tank.z) * .5 - .01;
   let q = (p + v * scene.age - scene.origin) * scene.cell;
   return vec3f(clamp(q.x, -half.x, half.x), max(q.y, .01), clamp(q.z, -half.y, half.y));
+}
+
+const TICKS = 16.;                        // a second, for the time in a stain
+fn coverOf(stain: u32) -> f32 { return f32(stain & 0xffff) / 65535.; }
+fn ageOf(stain: u32) -> f32 {
+  let now = scene.time * TICKS;
+  return (f32((u32(now) - (stain >> 16)) & 0xffff) + fract(now)) / (TICKS * LIFE);
+}
+fn stainOf(cover: f32, age: f32) -> u32 {
+  let now = scene.time * TICKS;
+  return u32(cover * 65535. + .5) | ((u32(now) - u32(max(age * TICKS * LIFE - fract(now), 0.) + .5)) << 16);
 }
 
 fn index(at: vec3i, size: vec3i) -> i32 {
@@ -143,12 +154,17 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let both = unpack2x16float(fine[here]);
   let sharp = both.x;
 
-  // A stain runs down slowly, gets thinner on its way and fades within a minute or two.
-  let above = stains[index(at + vec3i(0, 1, 0), size)] * .97;
+  // A stain runs down slowly and gets thinner on its way. The lower half of its number is how much blood there was, the
+  // upper half when it was last touched.
+  let above = stains[index(at + vec3i(0, 1, 0), size)];
   let old = stains[here];
-  let run = old + max(above - old, 0.) * min(scene.dt * 14., 1.);
-  let stain = max(run * (1. - scene.dt * FADE), smoothstep(LEVEL * .3, LEVEL * 3., sharp));
-  stains[here] = stain;
+  let had = coverOf(old);
+  let more = max(coverOf(above) * .97 - had, 0.) * min(scene.dt * 14., 1.);
+  let touches = smoothstep(LEVEL * .3, LEVEL * 3., sharp);
+  var stain = max(had + more, touches);
+  let age = min((had * ageOf(old) + more * ageOf(above)) / max(stain, 1e-4), 1. - smoothstep(.15, .45, touches));
+  if (age >= 1.) { stain = 0.; }
+  stains[here] = stainOf(stain, age);
 
   // Smooth where there is much blood, sharp in thin strands and on the logo.
   let p = ((vec3f(at) + .5) / vec3f(size) - vec3f(.5, 0, .5)) * vec3f(scene.tank.x, scene.top, scene.tank.z);
@@ -156,7 +172,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let sum = max(soft * (1. - skin), sharp * mix(.8, 1., skin));
   // The logarithm of a blurred drop is a round parabola. Interpolated, it stays round, the density itself does not.
   let level = LEVEL * max(1. + .25 * log(max(sum, 1e-6) / LEVEL), 0.);
-  textureStore(fieldOut, at, vec4f(level, stain, both.y / max(sharp, 1e-3) * FASTEST, 1));
+  textureStore(fieldOut, at, vec4f(level, stain, both.y / max(sharp, 1e-3) * FASTEST, stain * (clock() - age)));
 }
 
 // The same particles seen from the light. They are hexagons: a round shape would need a fragment shader to cut it.
@@ -220,7 +236,7 @@ fn mirror(p: vec3f, r: vec3f) -> vec3f {
     let away = toLogo(q);
     clear = min(clear, 1. - smoothstep(LEVEL * 1.05, LEVEL * 1.32, density(q)));
     if (away < .012 && s > .1) {
-      let skin = mix(vec3f(.33), vec3f(.05, .001, .001), smoothstep(.2, .6, fieldAt(q).y));
+      let skin = mix(vec3f(.33), vec3f(.05, .001, .001), smoothstep(.2, .6, freshAt(q)));
       return skin * LAMP * scene.lamp * (.16 + 1.6 * beam(q)) * clear;
     }
     s += clamp(away, .03, .3);

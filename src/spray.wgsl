@@ -47,21 +47,22 @@ struct Streak {
 struct Spot {
   @builtin(position) clip: vec4f,
   @location(0) @interpolate(flat) place: vec4f,     // its middle and its radius
-  @location(1) @interpolate(flat) way: vec4f,       // the way its drop came, and how fresh it is
+  @location(1) @interpolate(flat) way: vec4f,       // the way its drop came, and its age
 }
 @vertex fn spotVertex(@builtin(vertex_index) i: u32, @location(0) drop: vec4f, @location(1) speed: vec4f) -> Spot {
   let place = (drop.xyz - scene.origin) * scene.cell;
   let way = normalize(speed.xyz * scene.cell);
   let radius = max(drop.w * SPLAT, pixelAt(place) * .7);
-  let fresh = exp(-FADE * (scene.time - speed.w)) * smoothstep(0., 4., speed.w - scene.wiped);
-  if (fresh < fieldAt(place - way * .03).y) { return Spot(vec4f(0, 0, -1, 1), vec4f(0), vec4f(0)); }      // washed away
+  let age = 1. - (1. - (scene.time - speed.w) / LIFE) * smoothstep(0., 4., speed.w - scene.wiped);
+  let film = stainAt(place - way * .03, vec3f(0), vec4f(.5));
+  if (age >= 1. || (film.x > .9 && film.y < age)) { return Spot(vec4f(0, 0, -1, 1), vec4f(0), vec4f(0)); }      // gone or washed away
   let view = normalize(scene.eye - place);
   let right = normalize(cross(vec3f(0, 1, 0), view));
   let up = cross(view, right);
   let long = vec2f(dot(right, way), dot(up, way));
   let at = corner(i) * sqrt(1. + 15. * long * long) * radius * 1.4;
   let clip = scene.viewProj * vec4f(place + right * at.x + up * at.y, 1);
-  return Spot(clip, vec4f(place, radius), vec4f(way, fresh));
+  return Spot(clip, vec4f(place, radius), vec4f(way, age));
 }
 @fragment fn spotFragment(v: Spot) -> @location(0) vec4f {
   let bare = bareAt(v.clip.xy);
@@ -71,11 +72,12 @@ struct Spot {
   let radius = v.place.w;
   let d = sqrt(dot(q, q) - DRAWN * along * along) / radius + (noise(bare.p * .5 / radius + 7.) - .5) * .7;
   let edge = pixelAt(bare.p) / radius * .5;
-  // Blood that came after it has washed it away. A stain fades just as fast as a spot, so it does not come back.
-  let cover = smoothstep(1. + edge, 1. - edge, d) * smoothstep(1., 1.2, v.way.w / max(bare.stain, .01));
+  // Blood that came after it has washed it away.
+  let washed = filmed(bare.stain, bare.way) * smoothstep(.03, 0., bare.stain.y - v.way.w);
+  let cover = smoothstep(1. + edge, 1. - edge, d) * (1. - washed);
   if (cover < .01) { discard; }
   let under = stained(bare.surface, bare.stain, bare.n, bare.way);
-  var s = stained(bare.surface, 1.4 * v.way.w, bare.n, bare.way);
+  var s = stained(bare.surface, vec2f(1, v.way.w), bare.n, bare.way);
   s.albedo *= mix(1., 1.8, bloody(s) * (1. - bloody(under)));     // so thin it is lighter, but not on blood
   return vec4f(develop(air(shade(bare.p, s, v.clip.xy), bare.p, 1.), bare.p, v.clip.xy).rgb, cover);
 }

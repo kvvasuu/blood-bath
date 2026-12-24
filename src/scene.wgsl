@@ -28,7 +28,7 @@ struct Scene {
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(1) @binding(0) var shadowMap: texture_depth_2d;
 @group(1) @binding(1) var shadowSampler: sampler_comparison;
-@group(2) @binding(0) var field: texture_3d<f32>;       // x: density of the blood, y: stains it left
+@group(2) @binding(0) var field: texture_3d<f32>;       // x: density of the blood, y: stains it left, w: the same times when
 @group(2) @binding(1) var fieldSampler: sampler;
 @group(2) @binding(2) var outline: texture_2d<f32>;     // distance to the outline of the logo, 1 is half a metre
 
@@ -168,8 +168,8 @@ struct Surface {
   glow: f32,        // light from the ball that comes through from behind, only blood has it
 }
 
-fn fieldAt(p: vec3f) -> vec2f {
-  return textureSampleLevel(field, fieldSampler, p / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5), 0).xy;
+fn fieldAt(p: vec3f) -> vec4f {
+  return textureSampleLevel(field, fieldSampler, p / vec3f(scene.tank.x, scene.top, scene.tank.z) + vec3f(.5, 0, .5), 0);
 }
 
 // The nearest point of the logo: the direction away from it, and the distance, negative inside.
@@ -197,20 +197,36 @@ fn toLogo(p: vec3f) -> f32 {
 // How much of a surface is covered in blood, 0 to 1.
 fn bloody(s: Surface) -> f32 { return smoothstep(.4, .9, 1. - s.albedo.g / s.albedo.r); }
 
-// How much blood has been at p. The field is coarse: looking a little beside the point gives the stain a ragged edge.
-fn stainAt(p: vec3f, n: vec3f, way: vec4f) -> f32 {
+const LIFE = 55.;                         // for how long blood stays on the concrete, in seconds
+// Beside a stain stands when it was touched, not how old it is: a number that grows would be rounded to and fro, and spots
+// as old as the film below them would flicker.
+fn clock() -> f32 { return fract(scene.time / LIFE); }
+fn freshAt(p: vec3f) -> f32 { let stain = fieldAt(p).yw; return stain.x * (1. - clock()) + stain.y; }
+// How much blood has been at p, and how much of its time there is over, both from 0 to 1. The field is coarse: looking a
+// little beside the point gives the stain a ragged edge.
+fn stainAt(p: vec3f, n: vec3f, way: vec4f) -> vec2f {
   let ragged = way.xyz - .5;
-  return fieldAt(p + n * .02 + (ragged - n * dot(ragged, n)) * .08).y;
+  let stain = fieldAt(p + n * .02 + (ragged - n * dot(ragged, n)) * .08).yw;
+  return vec2f(stain.x, clock() - stain.y / max(stain.x, 1e-3));
 }
-const FADE = .015;                        // how fast blood on the concrete fades, a second
+// On the walls it has run down, here and there a long way.
+fn runDown(way: vec4f) -> vec4f { let far = clamp(way.w - .4, 0., .3); return way + vec4f(0, far * far * 25., 0, 0); }
+// Where the film ends.
+fn filmed(stain: vec2f, way: vec4f) -> f32 { return smoothstep(0., .15, stain.x - way.w * .8); }
 // The film it left there. n is the normal of the bare shape.
-fn stained(s: Surface, stain: f32, n: vec3f, way: vec4f) -> Surface {
-  if (stain < .01) { return s; }
-  let runs = way.w * 1.3 - .2;
-  let film = smoothstep(.0, .3, stain - runs * .95);
-  let thick = smoothstep(.1, .7, stain - runs);
-  let red = mix(vec3f(.062, .0011, .0006), vec3f(.042, .0007, .0004), thick);
-  return Surface(mix(s.albedo, red * (.6 + s.albedo * 1.6), film), normalize(mix(s.normal, n, film * .4)), mix(s.gloss, .07, film), s.open, s.sky, s.glow);
+fn stained(s: Surface, stain: vec2f, n: vec3f, way: vec4f) -> Surface {
+  let film = filmed(stain, way);
+  if (film == 0.) { return s; }
+  // It dries: first it is red and wet, then brown and dull. And it soaks in: little by little the concrete shows through,
+  // last where the rivulets were.
+  let thin = smoothstep(.35, .65, way.w);
+  let dry = smoothstep(.04, .3, stain.y * mix(.8, 1.4, thin));
+  let depth = 5. * pow(1. - stain.y, 3.5) * mix(1.3, .55, thin) * mix(.4, 1., smoothstep(.0, .5, stain.x - way.w * .8));
+  let through = exp(-mix(vec3f(1.1, 2.4, 2.7), vec3f(2.2, 2.8, 3.1), dry) * depth);
+  let red = mix(mix(vec3f(.042, .0007, .0004), vec3f(.062, .0011, .0006), thin), vec3f(.026, .0032, .0024), dry);
+  let hides = 1. - through.r;
+  return Surface(mix(s.albedo, s.albedo * through + red * (.6 + s.albedo * 1.6) * hides, film),
+    normalize(mix(s.normal, n, film * mix(.4, .1, dry))), mix(s.gloss, mix(.07, .02, dry), film * hides), s.open, s.sky, s.glow);
 }
 
 fn shade(p: vec3f, s: Surface, pixel: vec2f) -> vec3f {
@@ -228,7 +244,7 @@ fn dusk(p: vec3f, s: Surface) -> vec3f {
   // Light that bounces off the lit patch of floor. Once there is blood, it comes back red.
   let pool = vec3f(0, .1, -.35) - p;
   let bounce = max(dot(s.normal, normalize(pool)) * .75 + .25, 0.) / (.9 + dot(pool, pool));
-  let flooded = fieldAt(vec3f(0, .06, -.6)).y;
+  let flooded = freshAt(vec3f(0, .06, -.6));
   var light = mix(vec3f(.8, .82, .72), vec3f(.95, .66, .58), flooded) * (bounce * 2.6 + .11) * scene.lamp * s.open;
 
   // The hatch is a window: everything that faces it gets some of its light.
@@ -488,7 +504,7 @@ fn wallSurface(p: vec3f, n: vec3f, b: Baked) -> Surface {
   var red = 0.;
   let wall = wallSurface(v.p, v.n, b);
   if (share < 1.) {
-    let s = stained(wall, stainAt(v.p, v.n, b.way), v.n, b.way);
+    let s = stained(wall, stainAt(v.p, v.n, runDown(b.way)), v.n, b.way);
     color = shade(v.p, s, v.clip.xy);
     red = bloody(s);
   }

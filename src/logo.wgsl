@@ -100,7 +100,7 @@ fn openAt(p: vec3f, n: vec3f) -> vec2f {
 }
 
 // What a pixel shows of the bare concrete, and how much blood has been there.
-struct Bare { p: vec3f, n: vec3f, surface: Surface, way: vec4f, stain: f32 }
+struct Bare { p: vec3f, n: vec3f, surface: Surface, way: vec4f, stain: vec2f }
 fn bareLogo(pixel: vec2f) -> Bare {
   let b = baked(pixel, vec3f(0));
   let start = glass(pixel);
@@ -119,7 +119,7 @@ fn bareAt(pixel: vec2f) -> Bare {
   let ray = glass(pixel) - scene.eye;
   let wall = vec3f(0, scene.tank.y * .5, 0) - n * scene.tank * .5;
   let p = scene.eye + ray * dot(n, wall - scene.eye) / dot(n, ray);
-  return Bare(p, n, wallSurface(p, n, b), b.way, stainAt(p, n, b.way));
+  return Bare(p, n, wallSurface(p, n, b), b.way, stainAt(p, n, runDown(b.way)));
 }
 
 struct Cut {
