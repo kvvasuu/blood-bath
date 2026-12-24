@@ -1,15 +1,14 @@
 // ---- blood ----
-// The particles are spread over a grid four times finer than the simulation's and blurred into a smooth
-// density. There is blood wherever it exceeds LEVEL. Whatever the blood has touched stays stained.
+// The particles are spread over a grid three or four times finer than the simulation's and blurred into a smooth
+// density, see FINE and COARSE in main.js. There is blood wherever it exceeds LEVEL. Whatever the blood has touched
+// stays stained.
 // How fast it moves travels along with the density: in the upper bits while it is summed up, in the second half after that.
 
 const LEVEL = .3;                         // the density at rest is 1
-const REST = 8. / 64.;                    // particles per voxel at rest
+const REST = 8. / (FINER * FINER * FINER); // particles per voxel at rest
 const STREAK = .05;                       // seconds
 const STEPS = 8;
 const FASTEST = 8.;                       // metres per second
-const BLUR = array(.2957, .2247, .0987, .025, .0037);
-const SOFT = array(.3633, .2402, .0695, .0088);
 
 // Four particles, as in sim/bath.blood: where they are, how full the tank is around them, how fast they move, and a
 // number from 0 to 1 that each of them keeps.
@@ -173,7 +172,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let there = unpack2x16float(fine[higher]);
   let feeds = ageOf(above) < RUNS && (there.x < LEVEL * .5 || there.y * FASTEST > there.x * .2);
   let had = coverOf(stains[here]);
-  let more = select(0., max(coverOf(above) * exp(-.47 * scene.cell.y) - had, 0.) * min(scene.dt * 14., 1.), feeds);
+  let more = select(0., max(coverOf(above) * exp(-1.88 / FINER * scene.cell.y) - had, 0.) * min(scene.dt * 3.5 * FINER, 1.), feeds);
   let touches = smoothstep(.3, 3., sharp / LEVEL);
   var stain = vec2f(max(had + more, touches), 0);
   stain.y = min((had * ageOf(stains[here]) + more * ageOf(above)) / max(stain.x, 1e-4), 1. - smoothstep(.15, .45, touches));
