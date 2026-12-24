@@ -34,24 +34,18 @@ fn world(p: vec3f, v: vec3f) -> vec3f {
 }
 
 const TICKS = 16.;                        // a second, for the time in a stain
-fn coverOf(stain: u32) -> f32 { return f32(stain & 0xffff) / 65535.; }
+fn coverOf(stain: u32) -> f32 { return f32(stain & 0xffff) / 65534.; }
 fn ageOf(stain: u32) -> f32 {
   let now = scene.time * TICKS;
   return (f32((u32(now) - (stain >> 16)) & 0xffff) + fract(now)) / (TICKS * LIFE);
 }
 fn stainOf(cover: f32, age: f32) -> u32 {
   let now = scene.time * TICKS;
-  return u32(cover * 65535. + .5) | ((u32(now) - u32(max(age * TICKS * LIFE - fract(now), 0.) + .5)) << 16);
+  return u32(cover * 65534. + .5) | ((u32(now) - u32(max(age * TICKS * LIFE - fract(now), 0.) + .5)) << 16);
 }
 
-// How much blood a stain has a frame later, and its age. Some more comes down from `above`, x as much and y as old. What
-// touches it now leaves at least x there, and nothing older than y.
-fn stainNow(old: u32, above: vec2f, now: vec2f) -> vec2f {
-  let had = coverOf(old);
-  let stain = max(had + above.x, now.x);
-  let age = min((had * ageOf(old) + above.x * above.y) / max(stain, 1e-4), now.y);
-  return vec2f(select(stain, 0., age >= 1.), age);
-}
+const RUNS = .07;                         // blood runs down until it is this old, about four seconds
+const STILL = .077;                       // under blood that lies still a stain is at least this old, so nothing runs down from it
 
 fn index(at: vec3i, size: vec3i) -> i32 {
   let p = clamp(at, vec3i(0), size - 1);
@@ -173,10 +167,17 @@ fn index(at: vec3i, size: vec3i) -> i32 {
 
   // A stain runs down slowly and gets thinner on its way. The lower half of its number is how much blood there was, the
   // upper half when it was last touched.
-  let above = stains[index(at + vec3i(0, 1, 0), size)];
-  let more = max(coverOf(above) * exp(-.47 * scene.cell.y) - coverOf(stains[here]), 0.) * min(scene.dt * 14., 1.);
+  // Nothing runs down from blood that lies still, or it would never end.
+  let higher = index(at + vec3i(0, 1, 0), size);
+  let above = stains[higher];
+  let there = unpack2x16float(fine[higher]);
+  let feeds = ageOf(above) < RUNS && (there.x < LEVEL * .5 || there.y * FASTEST > there.x * .2);
+  let had = coverOf(stains[here]);
+  let more = select(0., max(coverOf(above) * exp(-.47 * scene.cell.y) - had, 0.) * min(scene.dt * 14., 1.), feeds);
   let touches = smoothstep(.3, 3., sharp / LEVEL);
-  let stain = stainNow(stains[here], vec2f(more, ageOf(above)), vec2f(touches, 1. - smoothstep(.15, .45, touches)));
+  var stain = vec2f(max(had + more, touches), 0);
+  stain.y = min((had * ageOf(stains[here]) + more * ageOf(above)) / max(stain.x, 1e-4), 1. - smoothstep(.15, .45, touches));
+  if (stain.y >= 1.) { stain.x = 0.; }
   stains[here] = stainOf(stain.x, stain.y);
 
   // Smooth where there is much blood, sharp in thin strands and on the logo.
@@ -199,38 +200,55 @@ fn markAt(at: vec2i) -> vec2f {
   return vec2f(coverOf(mark), ageOf(mark));
 }
 
+const SPREAD = .0009;                     // how far it spreads to the sides on a metre down, in square metres
+const ACROSS = array(0, 0, 0, -1, 1);
+const DOWN = array(-1, 0, 1, 0, 0);
+fn wetness(stain: vec2f) -> f32 { return stain.x * pow(max(1. - stain.y, 0.), 3.); }
 @compute @workgroup_size(8, 8) fn mark(@builtin(global_invocation_id) id: vec3u) {
   let size = vec2i(textureDimensions(bakedTurn));
   let at = vec2i(id.xy);
   if (any(at >= size)) { return; }
-  let place = placeAt(at);
-  var q = place.p + place.n * .02;
-  if (place.code == 0) { q -= place.n * min(boxes(place.p), 0.); }      // what has broken off counts as if it were there
+  // Pores and what has broken off count as if they were filled, or blood would stop there and leave dry lines below.
+  var place = placeAt(at);
+  if (place.code == 0) { place = wholeAt(glass(vec2f(at) + .5) - scene.eye, place); }
+  let q = place.p + place.n * .02;
   let here = at.x + at.y * size.x;
-  var old = marksBefore[here];
+  let old = marksBefore[here];
+  var stain = vec2f(coverOf(old), ageOf(old));
   if (old == NEW) {
-    let stain = stainAt(q, vec3f(0));
-    old = stainOf(stain.x, stain.y);
+    stain = stainAt(q, vec3f(0));
+    stain.y = max(stain.y, STILL);
   }
-  // It runs down 30 cm in a second and gets thinner on its way. That is seldom a whole number of rows, so it is a part of two.
-  let far = scene.dt * .3;
-  let way = far / pixelAt(place.p);
-  let higher = vec2i(at.x, at.y - i32(way) - 1);
-  var above = vec2f(0);
-  if (higher.y >= 0 && abs(place.n.y) < .5 && i32(round(textureLoad(bakedTurn, higher, 0).a * 8. - 4.)) == place.code) {
-    let upper = marksBefore[higher.x + higher.y * size.x];
-    let lower = marksBefore[higher.x + (higher.y + 1) * size.x];
-    if (upper != NEW && lower != NEW) {
-      above = mix(coverOf(lower) * vec2f(1, ageOf(lower)), coverOf(upper) * vec2f(1, ageOf(upper)), fract(way));
+
+  // It runs down 30 cm in a second. That is seldom a whole number of rows, so it is a part of three. It also spreads to the
+  // sides, that closes narrow gaps, and gets thinner on its way, least in the rivulets.
+  if (abs(place.n.y) < .5) {
+    let far = scene.dt * .3;
+    let pixel = pixelAt(place.p);
+    let way = far / pixel;
+    let f = way - round(way);
+    let aside = min(SPREAD * far / (pixel * pixel), .2);
+    let parts = array(.5 * (.5 + f) * (.5 + f), .75 - f * f - 2. * aside, .5 * (.5 - f) * (.5 - f), aside, aside);
+    var comes = vec2f(0);
+    for (var i = 0; i < 5; i++) {
+      let start = at + vec2i(ACROSS[i], min(DOWN[i] - i32(round(way)), 0));
+      if (start.y < 0 || start.x < 0 || start.x >= size.x || i32(round(textureLoad(bakedTurn, start, 0).a * 8. - 4.)) != place.code) { continue; }
+      let mark = marksBefore[start.x + start.y * size.x];
+      let age = ageOf(mark);
+      if (mark == NEW || age > RUNS) { continue; }
+      comes += parts[i] * coverOf(mark) * vec2f(1, age);
     }
+    let thins = mix(1.5, 8., smoothstep(.35, .65, textureLoad(bakedRuns, at, 0).x));
+    comes = vec2f(comes.x * exp(-thins * far), comes.y / max(comes.x, 1e-4));
+    if (wetness(comes) > wetness(stain)) { stain = comes; }      // over blood that is dry already
   }
-  let more = max(above.x * exp(-1.9 * far) - coverOf(old), 0.);
+
   var level = density(q) / LEVEL;
   if (level > .6 && level < 1.4) { level = roundedAt(q, abs(place.n)).x / LEVEL; }      // the edge of the blood
-  // On dry blood it leaves a sharp edge, with wet blood it merges.
-  let oldest = .25 * smoothstep(1.25, 1., level) + .75 * smoothstep(1., .94, level);
-  let stain = stainNow(old, vec2f(more, above.y / max(above.x, 1e-4)), vec2f(smoothstep(.3, 3., exp(4. * (level - 1.))), oldest));
-  marksOut[here] = stainOf(stain.x, stain.y);
+  // On dry blood it leaves a sharp edge, with wet blood it merges. And nothing runs down from blood that lies still.
+  let oldest = max(.25 * smoothstep(1.25, 1., level) + .75 * smoothstep(1., .94, level), STILL * smoothstep(.4, .1, fieldAt(q).z));
+  stain = vec2f(max(stain.x, smoothstep(.3, 3., exp(4. * (level - 1.)))), min(stain.y, oldest));
+  marksOut[here] = stainOf(select(stain.x, 0., stain.y >= 1.), stain.y);
 }
 
 // The same particles seen from the light. They are hexagons: a round shape would need a fragment shader to cut it.

@@ -86,7 +86,7 @@ const lightLayout = device.createBindGroupLayout({ entries: [
   { binding: 0, visibility: COMPUTE, storageTexture: { format: 'rgba16float', viewDimension: '3d' } },
   { binding: 1, visibility: COMPUTE, buffer: { type: 'storage' } },
 ] })
-const concreteLayout = device.createBindGroupLayout({ entries: [6, 7, 13].map(binding => ({ binding, visibility: FRAGMENT | COMPUTE, texture: {} })) })
+const concreteLayout = device.createBindGroupLayout({ entries: [6, 7, 8, 13].map(binding => ({ binding, visibility: FRAGMENT | COMPUTE, texture: {} })) })
 const markLayout = device.createBindGroupLayout({ entries: ['read-only-storage', 'storage'].map((type, i) => ({ binding: 10 + i, visibility: COMPUTE, buffer: { type } })) })
 const reachLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: COMPUTE, storageTexture: { format: 'r32float' } }] })
 const fogPassLayout = device.createBindGroupLayout({ entries: [
@@ -180,7 +180,7 @@ function createConcrete(size) {
   })
   concrete = {
     size, textures, marks, turn: 0, views: views.slice(0, 4), hatch: views.slice(4), baked: false, samples: 0,
-    read: device.createBindGroup({ layout: concreteLayout, entries: [[6, 0], [7, 1], [13, 3]].map(([binding, i]) => ({ binding, resource: views[i] })) }),
+    read: device.createBindGroup({ layout: concreteLayout, entries: [6, 7, 8, 13].map((binding, i) => ({ binding, resource: views[i] })) }),
     mark: [0, 1].map(turn => device.createBindGroup({ layout: markLayout, entries: [1 - turn, turn].map((from, i) => ({ binding: 10 + i, resource: { buffer: marks[from] } })) })),
   }
   reach?.texture.destroy()
@@ -232,7 +232,11 @@ let buffers = [], shown = false
 function pourOn() {
   if (shown && !document.hidden) buffers.splice(0).forEach(buffer => worker.postMessage({ buffer }, [buffer]))
 }
-document.addEventListener('visibilitychange', pourOn)
+document.addEventListener('visibilitychange', () => {
+  finished = 0
+  since = performance.now()
+  pourOn()
+})
 worker.onmessage = ({ data }) => {
   if (data.id !== blood.id) return
   if (data.shape) {
@@ -483,7 +487,7 @@ const [
 // ---- frame ----
 
 const calm = matchMedia('(prefers-reduced-motion: reduce)')
-let color, depth, room, restart, drawn, last = 0
+let color, depth, room, restart, drawn, last = 0, elapsed = 0
 
 function resize() {
   const dpr = Math.min(devicePixelRatio, 2), limit = device.limits.maxTextureDimension2D
@@ -581,8 +585,9 @@ function frame(now) {
 
 function paint(now) {
   resize()
-  scene[35] = now / 1000
+  // In a hidden tab the time of the scene stands still with the simulation, or all stains would be dry afterwards.
   scene[43] = Math.min(now - last, 100) / 1000
+  scene[35] = elapsed += scene[43]
   scene[67] = (scene[67] + 1) % 1024
   last = now
   scene[51] = Math.min(Math.max(performance.timeOrigin + now - blood.at, 0), 34) / 1000

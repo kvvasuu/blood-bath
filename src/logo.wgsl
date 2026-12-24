@@ -62,6 +62,26 @@ fn openAt(p: vec3f, n: vec3f) -> vec2f {
   return vec2f(open / f32(AROUND), min((sky + 1e-4) / all, 1.));
 }
 
+// Where a ray from the eye meets the logo as it was before anything broke off: a flat face of one of its boxes.
+fn wholeAt(ray: vec3f, broken: Place) -> Place {
+  var first = 99.;
+  var n = vec3f(0);
+  for (var i = 0; i < BOX_COUNT; i++) {
+    let b = BOXES[i];
+    let middle = (vec3f(b.xy + b.zw, 0) * .5 - scene.eye) / ray;
+    let half = abs(vec3f((b.zw - b.xy) * .5, LOGO_DEPTH) / ray);
+    let enters = middle - half;
+    let leaves = middle + half;
+    let t = max(enters.x, max(enters.y, enters.z));
+    if (t < first && t < min(leaves.x, min(leaves.y, leaves.z))) {
+      first = t;
+      n = -sign(ray) * step(vec3f(t), enters);
+    }
+  }
+  if (first == 99.) { return broken; }
+  return Place(scene.eye + ray * first, n, 0);
+}
+
 @fragment fn logoBake(@builtin(position) pixel: vec4f) -> Baked {
   // The four places in a pixel that multisampling looks at.
   let samples = array(vec2f(-.125, -.375), vec2f(.375, -.125), vec2f(-.375, .125), vec2f(.125, .375));
