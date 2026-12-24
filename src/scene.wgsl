@@ -202,6 +202,7 @@ fn stainAt(p: vec3f, n: vec3f, way: vec4f) -> f32 {
   let ragged = way.xyz - .5;
   return fieldAt(p + n * .02 + (ragged - n * dot(ragged, n)) * .08).y;
 }
+const FADE = .015;                        // how fast blood on the concrete fades, a second
 // The film it left there. n is the normal of the bare shape.
 fn stained(s: Surface, stain: f32, n: vec3f, way: vec4f) -> Surface {
   if (stain < .01) { return s; }

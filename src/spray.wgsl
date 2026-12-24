@@ -53,16 +53,14 @@ struct Spot {
   let place = (drop.xyz - scene.origin) * scene.cell;
   let way = normalize(speed.xyz * scene.cell);
   let radius = max(drop.w * SPLAT, pixelAt(place) * .7);
-  // Where there is blood already, nobody would see it.
-  let dry = smoothstep(.85, .65, fieldAt(place - way * .03).y);
-  if (dry == 0.) { return Spot(vec4f(0, 0, -1, 1), vec4f(0), vec4f(0)); }
+  let fresh = exp(-FADE * (scene.time - speed.w)) * smoothstep(0., 4., speed.w - scene.wiped);
+  if (fresh < fieldAt(place - way * .03).y) { return Spot(vec4f(0, 0, -1, 1), vec4f(0), vec4f(0)); }      // washed away
   let view = normalize(scene.eye - place);
   let right = normalize(cross(vec3f(0, 1, 0), view));
   let up = cross(view, right);
   let long = vec2f(dot(right, way), dot(up, way));
   let at = corner(i) * sqrt(1. + 15. * long * long) * radius * 1.4;
   let clip = scene.viewProj * vec4f(place + right * at.x + up * at.y, 1);
-  let fresh = exp(-.015 * (scene.time - speed.w)) * smoothstep(0., 4., speed.w - scene.wiped) * dry;
   return Spot(clip, vec4f(place, radius), vec4f(way, fresh));
 }
 @fragment fn spotFragment(v: Spot) -> @location(0) vec4f {
@@ -73,9 +71,11 @@ struct Spot {
   let radius = v.place.w;
   let d = sqrt(dot(q, q) - DRAWN * along * along) / radius + (noise(bare.p * .5 / radius + 7.) - .5) * .7;
   let edge = pixelAt(bare.p) / radius * .5;
-  let cover = smoothstep(1. + edge, 1. - edge, d);
+  // Blood that came after it has washed it away. A stain fades just as fast as a spot, so it does not come back.
+  let cover = smoothstep(1. + edge, 1. - edge, d) * smoothstep(1., 1.2, v.way.w / max(bare.stain, .01));
   if (cover < .01) { discard; }
-  var s = stained(bare.surface, max(1.4 * v.way.w, bare.stain), bare.n, bare.way);
-  s.albedo *= mix(1., 1.8, bloody(s));    // thin blood is lighter
+  let under = stained(bare.surface, bare.stain, bare.n, bare.way);
+  var s = stained(bare.surface, 1.4 * v.way.w, bare.n, bare.way);
+  s.albedo *= mix(1., 1.8, bloody(s) * (1. - bloody(under)));     // so thin it is lighter, but not on blood
   return vec4f(develop(air(shade(bare.p, s, v.clip.xy), bare.p, 1.), bare.p, v.clip.xy).rgb, cover);
 }

@@ -147,7 +147,7 @@ fn index(at: vec3i, size: vec3i) -> i32 {
   let above = stains[index(at + vec3i(0, 1, 0), size)] * .97;
   let old = stains[here];
   let run = old + max(above - old, 0.) * min(scene.dt * 14., 1.);
-  let stain = max(run * (1. - scene.dt * .015), smoothstep(LEVEL * .3, LEVEL * 3., sharp));
+  let stain = max(run * (1. - scene.dt * FADE), smoothstep(LEVEL * .3, LEVEL * 3., sharp));
   stains[here] = stain;
 
   // Smooth where there is much blood, sharp in thin strands and on the logo.
