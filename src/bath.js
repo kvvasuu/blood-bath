@@ -15,14 +15,14 @@ const RUSH = { ...POUR, radius: .23, speed: 3.3 }   // the showcase has no time 
 
 const module = fetch(wasm).then(r => r.arrayBuffer()).then(b => WebAssembly.compile(b))
 addEventListener('unhandledrejection', e => setTimeout(() => { throw e.reason }))   // the page only hears of errors outside promises
-let ball = null, pull = null, ear = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
+let ball = null, pull = null, pulls = [], ear = null, max = 0, bath, spare = [], due = 0, timer = 0, waiting = false
 // Timers wait at least 4 ms, and with many particles there is no time for that. A message to itself comes at once.
 const { port1, port2 } = new MessageChannel()
 port1.onmessage = tick
 
 onmessage = async ({ data }) => {
   if ('ball' in data) { ball = data.ball; return }
-  if ('pull' in data) { pull = data.pull; return }   // gravity and what shakes the phone, in m/s²
+  if ('pull' in data) { pulls.push(data); return }   // gravity and what shakes the phone or the window, in m/s², and for how long
   if ('ear' in data) { ear = data.ear; return }   // the audio thread listens at the other end
   if (data.buffer) {
     spare.push(data.buffer)
@@ -127,6 +127,13 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
       }
       wasm.bath_ball(parts, k, ...sphere, BOUNCE)
       wasm.bath_block(open, length, au, length, av, length, aw, length, open1, length, au1, length, av1, length, aw1, length, moved, length, ...n, ...sphere)
+      // A fast screen sends more than one in a step. All of them count, each for as long as it has lasted.
+      if (pulls.length) {
+        const sum = [0, 0, 0, 0]
+        for (const { pull, dt } of pulls) [...pull ?? [0, -GRAVITY, 0], 1].forEach((v, i) => { sum[i] += v * (dt + 1e-4) })
+        pull = pulls.at(-1).pull && sum.slice(0, 3).map(v => v / sum[3])
+        pulls = []
+      }
       // Blood clings and comes to rest by how strong gravity is, so it always needs some that points down. The rest is extra.
       const down = pull ? Math.min(Math.max(-pull[1], 3), 36) : GRAVITY
       const gravity = [down / cell[1], ...pull ? [pull[0] / cell[0], (pull[1] + down) / cell[1], pull[2] / cell[2]] : [0, 0, 0]]
