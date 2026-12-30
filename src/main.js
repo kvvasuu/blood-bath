@@ -7,6 +7,7 @@ import fogCode from './fog.wgsl?raw'
 import hatchCode from './hatch.wgsl?raw'
 import logoCode from './logo.wgsl?raw'
 import sprayCode from './spray.wgsl?raw'
+import bubblesCode from './bubbles.wgsl?raw'
 import soundWasm from './sound.wasm?url'
 import soundUrl from './sound.js?worker&url'
 
@@ -50,7 +51,7 @@ const BOXES = array(${BOXES.map(box => `vec4f(${box})`)});
 const LOGO_DEPTH = ${LOGO_DEPTH / 2};`
 const write = ({ voxels, blur, soft }) => device.createShaderModule({ code: [
   shapeCode, `const FINER = ${voxels}.;`, `const BLUR = array(${blur});`, `const SOFT = array(${soft});`,
-  sceneCode, hatchCode, logoCode, bloodCode, ballCode, fogCode, sprayCode,
+  sceneCode, hatchCode, logoCode, bloodCode, ballCode, fogCode, sprayCode, bubblesCode,
 ].join('\n') })
 const module = write(FINE)
 
@@ -59,7 +60,7 @@ const module = write(FINE)
 // The particles, in blocks of four as the simulation has them.
 const particleBuffer = device.createBuffer({ size: MAX_PARTICLES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
 // The spray, see spray.wgsl.
-const [dropBuffer, spotBuffer] = [DROPS, SPOTS].map(count => device.createBuffer({ size: count * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }))
+const [dropBuffer, spotBuffer, bubbleBuffer] = [DROPS, SPOTS, 1024].map(count => device.createBuffer({ size: count * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }))
 
 const scene = new Float32Array(72)
 const sceneBuffer = device.createBuffer({ size: scene.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
@@ -260,13 +261,14 @@ worker.onmessage = ({ data }) => {
     pourOn()
     return
   }
-  const { buffer, count, drops, landed, time, at, ms } = data
+  const { buffer, count, drops, landed, bubbles, time, at, ms } = data
+  device.queue.writeBuffer(bubbleBuffer, 0, buffer, (count + drops + landed) * 32, bubbles * 32)
   device.queue.writeBuffer(particleBuffer, 0, buffer, 0, count * 32)
   device.queue.writeBuffer(dropBuffer, 0, buffer, count * 32, drops * 32)
   land(new Float32Array(buffer, (count + drops) * 32, landed * 8))
   buffers.push(buffer)
   pourOn()
-  Object.assign(blood, { count, drops, time, at, ms: blood.ms + (ms - blood.ms) * (blood.ms ? .05 : 1) })
+  Object.assign(blood, { count, drops, bubbles, time, at, ms: blood.ms + (ms - blood.ms) * (blood.ms ? .05 : 1) })
   scene[54] = count
 }
 // A new spot takes the place of the oldest one, and that has faded by then.
@@ -441,6 +443,7 @@ function feel({ accelerationIncludingGravity: all, acceleration: own }) {
   if (Math.hypot(...shake) > Math.hypot(...held.shake)) held.shake = shake   // between two pictures the hardest one counts
   held.on = true
 }
+
 function lean(dt) {
   const { on, at } = held, limit = (v, most) => Math.min(most, Math.max(-most, v))
   const past = v => Math.sign(v) * Math.max(0, Math.abs(v) - LEAN.quiet) * LEAN.gain
@@ -550,7 +553,7 @@ const counted = pipelines => pipelines.map(async pipeline => {
 // All at once. One after the other they would take five seconds on the first visit.
 const [
   logoBakePipeline, wallBakePipeline, hatchPipeline,
-  logoPipeline, wallPipeline, bloodPipeline, ballPipeline, streakPipeline, spotPipeline,
+  logoPipeline, wallPipeline, bloodPipeline, ballPipeline, streakPipeline, spotPipeline, bubblePipeline,
   shadowPipeline, dropPipeline, ballShadowPipeline,
   fogLightPipeline, fogSumPipeline, reachPipeline, markPipeline, lightMapPipeline,
   windPushPipeline, windBlowPipeline, windEvenPipeline, windOddPipeline, windFlowPipeline,
@@ -569,6 +572,7 @@ const [
   draw('ball', { blend: over('one'), topology: 'triangle-strip', depthWriteEnabled: false }),
   draw('streak', speck),
   draw('spot', { ...speck, depthCompare: 'always' }),
+  draw('bubble', speck),
   shade('logoShadowVertex'),
   shade('dropVertex', { layouts: [particleLayout, fieldLayout] }),
   shade('ballShadowVertex', { fragment: 'ballShadowFragment' }),
@@ -647,7 +651,7 @@ function build(aspect) {
 // Starts with an empty cell. Waits until the window or the slider has stopped changing.
 function pour() {
   blood.id++
-  blood.count = blood.drops = blood.time = spots.count = 0
+  blood.count = blood.drops = blood.bubbles = blood.time = spots.count = 0
   createField([1, 1, 1], { size: [1, 1], distance: [0] })
   logoMap = null
   clearTimeout(restart)
@@ -821,6 +825,11 @@ function paint(now) {
   if (blood.count) {
     pass.setPipeline(bloodPipeline)
     pass.draw(3)
+  }
+  if (blood.bubbles) {
+    pass.setPipeline(bubblePipeline)
+    pass.setVertexBuffer(0, bubbleBuffer)
+    pass.draw(4, blood.bubbles)
   }
   if (blood.drops) {
     pass.setPipeline(streakPipeline)
