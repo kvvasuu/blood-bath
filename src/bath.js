@@ -11,7 +11,7 @@ const DROPS = 4096, LANDED = 512   // drops of the spray in the air, the same as
 const FLIP = .96, PULL = .5   // thicker blood: less FLIP, it is for 20,000 particles; streams that hold together better: more PULL
 const BOUNCE = .35, DRAG = { radius: .34, grip: .7, top: 8, spray: 1 }   // how hard blood bounces off the ball, how much of it comes along, how fast at most, and how much spray flies
 const WILD = { radius: .26, grip: .8, top: 12, spray: 14 }   // the ball of the showcase hits harder
-const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .5, speed: 2.8, delay: 1 }   // it wanders between right and left, half on the logo, half in front of it
+const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .17, speed: 2.8, delay: 1 }   // it wanders between right and left, half on the logo, half in front of it
 const RUSH = { ...POUR, radius: .23, speed: 3.3 }   // the showcase has no time to lose
 
 const module = fetch(wasm).then(r => r.arrayBuffer()).then(b => WebAssembly.compile(b))
