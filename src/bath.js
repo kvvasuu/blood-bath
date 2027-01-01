@@ -6,7 +6,8 @@ import wasm from './bath.wasm?url'
 const VOLUME = 3.3, LEVEL = .45, SHAFT = .625, STEP = 1 / 60   // m³ of blood, how deep it may get, and the way above the ceiling
 const GRAVITY = 12, ROUNDS = 20, STIFFNESS = 12, REST = 8, FINE = 8
 const SORT = 64   // steps
-const BUBBLES = 1024   // the same as in main.js
+const BUBBLES = 1536   // the same as in main.js
+const SQUARES = 8192   // of the floor, to find bubbles that touch
 const DROPS = 4096, LANDED = 512   // drops of the spray in the air, the same as in main.js, and how many of them can land in a step
 const FLIP = .96, PULL = .5   // thicker blood: less FLIP, it is for 20,000 particles; streams that hold together better: more PULL
 const BED = { height: .15, brake: .4 }   // the floor slows a pool down by this much a second, less and less up to this height in metres
@@ -65,7 +66,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
   const [open, au, av, aw, open1, au1, av1, aw1, moved, full, density, flow] = Array.from({ length: 12 }, () => alloc(length))
   const [u, v, w] = [0, 1, 2].map(() => alloc(faces))
   const push = alloc(half), blood = alloc(half), list = alloc(blocks * 3), block = alloc(blocks * 28)
-  const shock = alloc(particles), spray = alloc(DROPS * 8), spots = alloc(LANDED * 8), wet = alloc(length), heard = alloc(8), foam = alloc(BUBBLES * 8)
+  const shock = alloc(particles), spray = alloc(DROPS * 8), spots = alloc(LANDED * 8), wet = alloc(length), heard = alloc(8), foam = alloc(BUBBLES * 8), lives = alloc(BUBBLES * 2), links = alloc(BUBBLES + SQUARES)
   new Float32Array(wasm.memory.buffer, boxes, BOXES.length * 4).set(BOXES.flat())
   const [left, right] = [-1, 1].map(side => n[0] / 2 + (hatch.x + side * hatch.width) / cell[0])
   const [back, front] = [-1, 1].map(side => n[2] / 2 + (hatch.z + side * hatch.depth) / cell[2])
@@ -136,7 +137,7 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
       wasm.bath_to_grid(parts, k, open1, length, au1, length, av1, length, aw1, length, u, faces, v, faces, w, faces, full, length, density, length, flow, length, blood, half, ...n)
       wasm.bath_pressure(open1, length, au1, length, av1, length, aw1, length, moved, length, density, length, flow, length, blood, half, u, faces, v, faces, w, faces, push, half, list, blocks * 3, block, blocks * 28, ...n, ROUNDS, STIFFNESS)
       wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, shock, particles, ...n, flip, PULL, cell[1])
-      bubbles = wasm.bath_bubble(parts, k, shock, particles, foam, BUBBLES * 8, bubbles, full, length, u, faces, w, faces, ...n, cell[1], 20000 / particles, STEP, steps * 7919, shape, area, thick)
+      bubbles = wasm.bath_bubble(parts, k, shock, particles, foam, BUBBLES * 8, lives, BUBBLES * 2, links, BUBBLES + SQUARES, bubbles, full, length, u, faces, v, faces, w, faces, ...n, cell[1], 20000 / particles, STEP, steps * 1000033, shape, area, thick)
       const flown = wasm.bath_fly(spray, drops * 8, spots + landed * 32, (LANDED - landed) * 8, full, length, wet, length, shape, area, thick, ...n, STEP, ...gravity, ...shaft)
       landed += flown >>> 16
       drops = wasm.bath_burst(parts, k, shock, particles, spray, DROPS * 8, flown & 65535, cell[1], 20000 / particles * (ball?.alone ? 1 + (WILD.spray - 1) * fury : 1), STEP, steps * 1000003)

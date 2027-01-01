@@ -60,7 +60,7 @@ const module = write(FINE)
 // The particles, in blocks of four as the simulation has them.
 const particleBuffer = device.createBuffer({ size: MAX_PARTICLES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
 // The spray, see spray.wgsl.
-const [dropBuffer, spotBuffer, bubbleBuffer] = [DROPS, SPOTS, 1024].map(count => device.createBuffer({ size: count * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }))
+const [dropBuffer, spotBuffer, bubbleBuffer] = [DROPS, SPOTS, 1536].map(count => device.createBuffer({ size: count * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }))
 
 const scene = new Float32Array(72)
 const sceneBuffer = device.createBuffer({ size: scene.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })

@@ -1274,21 +1274,42 @@ pub fn fly(mut drops: [f32], mut spots: [f32], full: [f32], mut wet: [f32], shap
 }
 
 // ---- bubbles ----
-// Air that a hard blow has taken under. Numbers per bubble: x, the height of the pool, z, radius in metres, age, life.
+// Air that a hard blow has taken under. The stream carries it along while it rises, large bubbles faster than small ones.
+// At the surface they float as foam: they draw together, push each other aside, and pop.
+// Numbers per bubble, for the picture: x, y, z, radius in metres, speed along x and z, how far it is out of the blood,
+// from 0 to 1, and how much of its skin is left while it pops.
 
 const BUBBLE: u64 = 8
+/// What else there is to know about each: the seconds it has left at the surface, and its place in the rim of foam, or 0 if
+/// it pops soon.
+const LIFE: u64 = 2
 /// Blood takes in air where its speed changes by more than this in one step, in metres per second.
 const FOAM: f32 = 0.45
 /// The chance of a raft for every metre per second above that. Turn this for more or fewer bubbles.
-const FROTH: f32 = 0.002
+const FROTH: f32 = 0.0016
 /// Bubbles in a raft.
-const RAFT: u64 = 7
+const RAFT: u64 = 14
 /// This part of the new bubbles stays for minutes, at most LASTING of them at a time. The rest pop soon.
 const STAYS: f32 = 0.18
-const LASTING: u64 = 600
+const LASTING: u64 = 900
 /// Those drift to the nearest wall or to the logo this fast, in metres per second, and rest in a rim of foam this wide.
 const DRIFT: f32 = 0.12
 const RIM: f32 = 0.16
+/// Blood is drawn where a cell is at least this full.
+const SEEN: f32 = 0.3
+/// At the surface a bubble follows its height this fast, 1 is at once. Cells there are full in one step and not in the next.
+const FOLLOW: f32 = 0.25
+/// It pops when the surface is suddenly this many cells below it, or when it is stuck in a gap of the logo.
+const AWAY: f32 = 3.0
+/// The seconds it takes to come out of the blood, to go under again and to pop.
+const RISES: f32 = 0.35
+const SINKS: f32 = 0.15
+const POPS: f32 = 0.07
+/// Bubbles closer than this, in metres, draw together, at most this fast in metres per second.
+const NEAR: f32 = 0.035
+const PULL: f32 = 0.15
+/// The floor in squares of this size, in metres, to find the neighbours. No two bubbles further apart than that touch.
+const SQUARE: f32 = 0.09
 
 /// The nearest wall or side of the logo: how far it is, in cells, and the way from it.
 struct Border { d: f32, x: f32, z: f32 }
@@ -1339,44 +1360,102 @@ fn level(full: [f32], x: f32, z: f32, g: Grid) -> f32 {
     j.to_f32() + full[at]
 }
 
-/// Moves the bubbles with the pool, pops the old ones and makes new ones. Returns how many there are.
+/// The height of the surface at (x, z), searched from `y`, where it was before. Searched from the floor, a cell that is thin
+/// for one step would pass for the surface.
+fn surface(full: [f32], x: f32, y: f32, z: f32, g: Grid) -> f32 {
+    let at = spot(x, y, z, g)
+    let j = clamp(y, 1.0, g.ny.to_f32() - 1.01).to_u64()
+    if full[at] == WET { return y }
+    while j + 1 < g.ny && full[at] > SEEN && full[at] != WET {
+        at += g.row
+        j += 1
+    }
+    while j > 1 && full[at - g.row] <= SEEN {
+        at -= g.row
+        j -= 1
+    }
+    j.to_f32() + (if full[at] == WET { 0.0 } else { full[at] })
+}
+
+/// The speed at (x, y, z) from one of the three fields of the flow. Each has its numbers half a cell off in two directions.
+fn speed_at(field: [f32], x: f32, y: f32, z: f32, g: Grid) -> f32 {
+    let a = clamp(x, 0.0, g.nx.to_f32() - 2.01)
+    let b = clamp(y, 0.0, g.ny.to_f32() - 2.01)
+    let c = clamp(z, 0.0, g.nz.to_f32() - 2.01)
+    let i = a.to_u64()
+    let j = b.to_u64()
+    let k = c.to_u64()
+    let both = between(field, i + j * g.row + k * g.slab, b - j.to_f32(), c - k.to_f32(), g)
+    lane(both, 0) + (lane(both, 2) - lane(both, 0)) * (a - i.to_f32())
+}
+
+/// Moves the bubbles, pops the old ones and makes new ones. Returns how many there are. `links` has one number per bubble
+/// and then one per square of the floor.
 @export("bath_bubble") @overflow(wrap)
-pub fn bubble(parts: [f32], shock: [f32], mut foam: [f32], count: u32, full: [f32], u: [f32], w: [f32], nx: u32, ny: u32, nz: u32, cell: f32, share: f32, dt: f32, seed: u32, shape: [f32], half: f32) -> u32 {
+pub fn bubble(parts: [f32], shock: [f32], mut foam: [f32], mut lives: [f32], mut links: [u32], count: u32, full: [f32], u: [f32], v: [f32], w: [f32], nx: u32, ny: u32, nz: u32, cell: f32, share: f32, dt: f32, seed: u32, shape: [f32], half: f32) -> u32 {
     let g = grid(nx, ny, nz)
     let lasting: u64 = 0
     let kept: u64 = 0
-    let at: u64 = 0
-    while at < count.to_u64() * BUBBLE {
-        let age = foam[at + 4] + dt
+    for n in 0..count.to_u64() {
+        let at = n * BUBBLE
         let x = foam[at]
+        let y = foam[at + 1]
         let z = foam[at + 2]
-        let y = level(full, x, z, g)
-        if age < foam[at + 5] && y > 1.5 {
-            let here = spot(x, y - 1.0, z, g)
-            let stays = foam[at + 5] > 20.0
-            let side = border(shape, half, x, y, z, g)
-            let keep = foam[at + 3] / cell + 0.25
+        let r = foam[at + 3]
+        let out = foam[at + 6]
+        let left = lives[n * LIFE]
+        let rest = lives[n * LIFE + 1]
+        let side = border(shape, half, x, y, z, g)
+        // Beside the logo the cells are part of it, so look a little further out.
+        let free = std.f32.max(1.3 - side.d, 0.0)
+        if full[spot(x + side.x * free, y, z + side.z * free, g)] == WET { free += 1.0 }
+        let stuck = full[spot(x + side.x * free, y, z + side.z * free, g)] == WET
+        let top = surface(full, x + side.x * free, y, z + side.z * free, g)
+        let deep = top - y
+        let floats = deep < (if out > 0.0 { 1.5 } else { 0.4 })
+        if stuck || top < 1.5 || deep < -AWAY { left = std.f32.min(left, POPS) }
+        if floats || left <= POPS { left -= dt }
+        if left > 0.0 {
+            let low = std.f32.min(y, top) - 0.7
+            let vy = speed_at(v, x - 0.5, low, z - 0.5, g)
+            let keep = r / cell + 0.25
             // Its own place in the rim, most of them close to the edge. There the flow hardly moves it any more.
-            let place = keep + RIM * foam[at + 6] * foam[at + 6] / cell
-            let flow = if stays && side.d < place + 0.3 { 0.2 } else { 1.0 }
-            let drift = if stays && side.d > place { DRIFT / cell } else { 0.0 }
-            let out = std.f32.max(keep - side.d, 0.0)
-            let vx = (u[here * 2] + u[(here + 1) * 2]) * 0.5 * flow - side.x * drift
-            let vz = (w[here * 2] + w[(here + g.slab) * 2]) * 0.5 * flow - side.z * drift
-            foam[kept] = clamp(x + vx * dt + side.x * out, 1.1, g.nx.to_f32() - 1.1)
-            foam[kept + 1] = y
-            foam[kept + 2] = clamp(z + vz * dt + side.z * out, 1.1, g.nz.to_f32() - 1.1)
-            if stays { lasting += 1 }
-            foam[kept + 3] = foam[at + 3]
-            foam[kept + 4] = age
-            foam[kept + 5] = foam[at + 5]
-            foam[kept + 6] = foam[at + 6]
-            kept += BUBBLE
+            let place = keep + RIM * rest * rest / cell
+            let rim = floats && rest > 0.0
+            let flow = if rim && side.d < place + 0.3 { 0.2 } else { 1.0 }
+            let drift = if rim { DRIFT / cell * clamp((side.d - place) * cell / 0.05, 0.0, 1.0) } else { 0.0 }
+            let aside = std.f32.max(keep - side.d, 0.0) * 0.5
+            let vx = speed_at(u, x, low - 0.5, z - 0.5, g) * flow - side.x * drift
+            let vz = speed_at(w, x - 0.5, low - 0.5, z, g) * flow - side.z * drift
+            // Nothing flows into a wall, but between the numbers of the grid it would seem so.
+            let into = if side.d < keep + 0.5 { std.f32.min(vx * side.x + vz * side.z, 0.0) } else { 0.0 }
+            vx -= side.x * into
+            vz -= side.z * into
+            // Blood that is thrown about shows no bubbles, they come up when it calms down.
+            let calm = clamp(2.0 - deep.abs(), 0.0, 1.0) * clamp(2.0 - vy.abs() * cell * 1.5, 0.0, 1.0)
+            let to = kept * BUBBLE
+            foam[to] = clamp(x + vx * dt + side.x * aside, 1.1, g.nx.to_f32() - 1.1)
+            foam[to + 1] = if floats { y + deep * FOLLOW } else { clamp(y + (vy + 3.1 * r.sqrt() / cell) * dt, 1.1, top) }
+            foam[to + 2] = clamp(z + vz * dt + side.z * aside, 1.1, g.nz.to_f32() - 1.1)
+            foam[to + 3] = r
+            foam[to + 4] = x
+            foam[to + 5] = z
+            foam[to + 6] = clamp(if floats { calm } else { 0.0 }, out - dt / SINKS, out + dt / RISES)
+            foam[to + 7] = std.f32.min(left / POPS, 1.0)
+            lives[kept * LIFE] = left
+            lives[kept * LIFE + 1] = rest
+            if rest > 0.0 { lasting += 1 }
+            kept += 1
         }
-        at += BUBBLE
+    }
+    pack(mut foam, mut links, kept, g, cell, dt)
+    for n in 0..kept {
+        let at = n * BUBBLE
+        foam[at + 4] = (foam[at] - foam[at + 4]) / dt
+        foam[at + 5] = (foam[at + 2] - foam[at + 5]) / dt
     }
     let hard = wide((FOAM * FOAM) / (cell * cell))
-    at = 0
+    let at: u64 = 0
     while at + FOUR <= parts.len() {
         let changes = load(shock, at / 8)
         if (changes > hard).any() {
@@ -1386,29 +1465,78 @@ pub fn bubble(parts: [f32], shock: [f32], mut foam: [f32], count: u32, full: [f3
                 let s = seed + (at.to_u32() / 8u32 + i.to_u32()) * 64u32
                 if change > 0.0 && lane(p.around, i) > 0.2 && random(s) < std.f32.min(change, 2.0) * FROTH * share && lane(p.y, i) < level(full, lane(p.x, i), lane(p.z, i), g) + 0.5 {
                     for n in 0..RAFT {
-                        if kept + BUBBLE > foam.len() { break }
-                        let r = s + n.to_u32() * 6u32 + 1u32
-                        let spread = if n == 0 { 0.0 } else { 0.11 / cell }
-                        let x = lane(p.x, i) + (random(r) - 0.5) * spread
-                        let z = lane(p.z, i) + (random(r + 1u32) - 0.5) * spread
-                        foam[kept] = x
-                        foam[kept + 1] = level(full, x, z, g)
-                        foam[kept + 2] = z
-                        foam[kept + 3] = if n == 0 { 0.022 + 0.022 * random(r + 2u32) } else { 0.008 + 0.014 * random(r + 2u32) }
-                        foam[kept + 4] = 0.0
+                        let to = kept * BUBBLE
+                        if to + BUBBLE > foam.len() { break }
+                        let r = s + n.to_u32() * 7u32 + 1u32
+                        let spread = if n == 0 { 0.0 } else { 0.07 / cell }
+                        foam[to] = lane(p.x, i) + (random(r) - 0.5) * spread
+                        foam[to + 1] = std.f32.max(lane(p.y, i) - 0.5 - random(r + 6u32) * spread, 1.1)
+                        foam[to + 2] = lane(p.z, i) + (random(r + 1u32) - 0.5) * spread
+                        foam[to + 3] = if n == 0 { 0.014 + 0.014 * random(r + 2u32) } else { 0.005 + 0.010 * random(r + 2u32) * random(r + 2u32) }
+                        foam[to + 4] = 0.0
+                        foam[to + 5] = 0.0
+                        foam[to + 6] = 0.0
+                        foam[to + 7] = 1.0
                         let stays = lasting < LASTING && random(r + 3u32) < STAYS
                         let q = random(r + 4u32)
-                        foam[kept + 5] = if stays { 60.0 + 120.0 * q } else { 0.8 + 4.0 * q * q }
-                        foam[kept + 6] = random(r + 5u32)
+                        lives[kept * LIFE] = if stays { 60.0 + 120.0 * q } else { 0.8 + 4.0 * q * q }
+                        lives[kept * LIFE + 1] = if stays { 0.001 + random(r + 5u32) } else { 0.0 }
                         if stays { lasting += 1 }
-                        kept += BUBBLE
+                        kept += 1
                     }
                 }
             }
         }
         at += FOUR
     }
-    (kept / BUBBLE).to_u32()
+    kept.to_u32()
+}
+
+/// Bubbles at the surface push each other aside where they touch, the small ones give way. Close ones draw together.
+@overflow(wrap)
+fn pack(mut foam: [f32], mut links: [u32], count: u64, g: Grid, cell: f32, dt: f32) {
+    let squares = foam.len() / BUBBLE
+    let scale = cell / SQUARE
+    let across = (g.nx.to_f32() * scale).to_u64() + 3
+    let all = std.num.min(across * ((g.nz.to_f32() * scale).to_u64() + 3), links.len() - squares)
+    for i in 0..all { links[squares + i] = 0u32 }
+    for n in 0..count {
+        let at = n * BUBBLE
+        if foam[at + 6] <= 0.0 { continue }
+        let x = foam[at]
+        let z = foam[at + 2]
+        let here = (x * scale).to_u64() + 1 + ((z * scale).to_u64() + 1) * across
+        // Each pair once: with those that are in the list already.
+        for k in 0..9 {
+            let square = here + k % 3 + k / 3 * across - across - 1
+            if square >= all { continue }
+            let next = links[squares + square]
+            while next != 0u32 {
+                let to = (next.to_u64() - 1) * BUBBLE
+                let dx = (foam[to] - foam[at]) * cell
+                let dz = (foam[to + 2] - foam[at + 2]) * cell
+                let a = foam[at + 3]
+                let b = foam[to + 3]
+                let far = (dx * dx + dz * dz).sqrt() + 0.0001
+                let gap = far - (a + b) * 0.95
+                if gap < NEAR {
+                    let shift = if gap < 0.0 { gap * 0.15 } else { std.f32.min(gap * 0.04, PULL * dt) * (1.0 - gap / NEAR) }
+                    let part = b * b / (a * a + b * b)
+                    let sx = dx / far * shift / cell
+                    let sz = dz / far * shift / cell
+                    foam[at] += sx * part
+                    foam[at + 2] += sz * part
+                    foam[to] -= sx * (1.0 - part)
+                    foam[to + 2] -= sz * (1.0 - part)
+                }
+                next = links[next.to_u64() - 1]
+            }
+        }
+        if here < all {
+            links[n] = links[squares + here]
+            links[squares + here] = (n + 1).to_u32()
+        }
+    }
 }
 
 /// Names every export, which keeps them all in the module. The host never calls it.
@@ -1439,7 +1567,7 @@ pub fn root(flag: u32) -> u32 {
     burst(parts, more, mut flow, 0u32, 1.0, 0.0, 0.0, 0u32)
     hear(parts, more, mut flow, 1.0, 0.0, 0.0, 1.0)
     fly(mut more, mut flow, full, mut blood, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    bubble(parts, more, mut flow, 0u32, full, u, w, 0u32, 0u32, 0u32, 1.0, 0.0, 0.0, 0u32, shape, 0.0)
+    bubble(parts, more, mut flow, mut blood, mut list, 0u32, full, u, v, w, 0u32, 0u32, 0u32, 1.0, 0.0, 0.0, 0u32, shape, 0.0)
     ball(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     drag(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     stir(mut parts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
