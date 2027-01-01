@@ -35,6 +35,8 @@ const ABOVE: f32 = 1.15
 const THIN: f32 = 0.8
 /// How far below the bars the blood stays parted, in gaps between them.
 const WAKE: f32 = 1.6
+/// Blood this fast, in metres per second, is thinnest. The slower it is, the thicker.
+const RUNNY: f32 = 1.34
 /// Over-relaxation of the pressure solver. A pool a few cells deep settles fastest with about this.
 const RELAX: f32 = 1.6
 /// Numbers per block of the pressure solver: six neighbours and the flow, for four cells each.
@@ -605,8 +607,10 @@ fn strike(x: simd<f32, 4>, y: simd<f32, 4>, dx: simd<f32, 4>, dy: simd<f32, 4>, 
 /// Where the tank is full, every particle has its own height to rest at within the lowest cell. If they all
 /// lay right on the floor, where the flow is 0, nothing would lift them and the pool would sink into itself.
 /// `gravity` points down. (pull_x, pull_y, pull_z) is what else pulls, when a phone leans or is shaken.
+/// The floor slows down a pool by `brake` a second, less and less up to `bed` above it. A thin layer runs freely, or it
+/// would not spread.
 @export("bath_move") @overflow(wrap)
-pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, pull_x: f32, pull_y: f32, pull_z: f32, roof: f32, left: f32, right: f32, back: f32, front: f32, bar_y: f32, bar: f32, gap: f32, middle: f32) {
+pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u32, nz: u32, dt: f32, gravity: f32, pull_x: f32, pull_y: f32, pull_z: f32, roof: f32, left: f32, right: f32, back: f32, front: f32, bar_y: f32, bar: f32, gap: f32, middle: f32, bed: f32, brake: f32) {
     let g = grid(nx, ny, nz)
     let zero = wide(0.0)
     let one = wide(1.0)
@@ -622,9 +626,12 @@ pub fn move_particles(mut parts: [f32], shape: [f32], half: f32, nx: u32, ny: u3
         let pace = p.vx * p.vx + p.vy * p.vy + p.vz * p.vz
         let go = wide(dt) * pace / (pace + slow)
         let ground = lo + p.own * p.around * wide(0.85)
-        let vx = p.vx
+        let low = std.simd.f32x4.max(one - (p.y - one) * wide(1.0 / bed), zero)
+        let deep = std.simd.f32x4.max(p.around * wide(2.0) - one, zero)
+        let slide = one - low * deep * wide(brake * dt)
+        let vx = p.vx * slide
         let vy = p.vy - wide(gravity * dt)
-        let vz = p.vz
+        let vz = p.vz * slide
         let x = p.x + p.vx * go
         let y = within(p.y + p.vy * go, ground, top)
         let z = p.z + p.vz * go
@@ -1068,14 +1075,14 @@ fn between(field: [f32], at: u64, y: f32, z: f32, g: Grid) -> simd<f32, 4> {
 /// motion, so a falling stream gets thin instead of breaking up into drops.
 /// `shock` gets how much the speed of every particle has changed, squared.
 @export("bath_to_particles") @overflow(wrap)
-pub fn to_particles(mut parts: [f32], u: [f32], v: [f32], w: [f32], full: [f32], mut shock: [f32], nx: u32, ny: u32, nz: u32, flip: f32, pull: f32) {
+pub fn to_particles(mut parts: [f32], u: [f32], v: [f32], w: [f32], full: [f32], mut shock: [f32], nx: u32, ny: u32, nz: u32, flip: f32, pull: f32, cell: f32) {
     let g = grid(nx, ny, nz)
     let one = wide(1.0)
     let at: u64 = 0
     while at + FOUR <= parts.len() {
         let old = take(parts[at..at + FOUR])
         let p = places(old, g)
-        let fast = std.simd.f32x4.min((old.vx * old.vx + old.vy * old.vy + old.vz * old.vz) * wide(1.0 / 150.0), one)
+        let fast = std.simd.f32x4.min((old.vx * old.vx + old.vy * old.vy + old.vz * old.vz) * wide(cell * cell / (RUNNY * RUNNY)), one)
         let keep = one - wide(1.0 - flip) * (wide(3.0) - wide(2.0) * fast)
         let vx = gather(u, p.u, p.x, p.hy, p.hz, old.vx, keep, g)
         let vy = gather(v, p.v, p.hx, p.y, p.hz, old.vy, keep, g)
@@ -1426,9 +1433,9 @@ pub fn root(flag: u32) -> u32 {
     logo(parts, mut shape, 0u32, 0u32, 1.0, 1.0)
     openings(shape, 0.0, mut open, mut au, mut av, mut aw, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
     pour(mut parts, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
-    move_particles(mut parts, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    move_particles(mut parts, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
     to_grid(parts, open, au, av, aw, mut u, mut v, mut w, mut full, mut more, mut flow, mut blood, 0u32, 0u32, 0u32)
-    to_particles(mut parts, u, v, w, full, mut more, 0u32, 0u32, 0u32, 0.0, 0.0)
+    to_particles(mut parts, u, v, w, full, mut more, 0u32, 0u32, 0u32, 0.0, 0.0, 1.0)
     burst(parts, more, mut flow, 0u32, 1.0, 0.0, 0.0, 0u32)
     hear(parts, more, mut flow, 1.0, 0.0, 0.0, 1.0)
     fly(mut more, mut flow, full, mut blood, shape, 0.0, 0u32, 0u32, 0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)

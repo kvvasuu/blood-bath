@@ -9,6 +9,7 @@ const SORT = 64   // steps
 const BUBBLES = 1024   // the same as in main.js
 const DROPS = 4096, LANDED = 512   // drops of the spray in the air, the same as in main.js, and how many of them can land in a step
 const FLIP = .96, PULL = .5   // thicker blood: less FLIP, it is for 20,000 particles; streams that hold together better: more PULL
+const BED = { height: .15, brake: .4 }   // the floor slows a pool down by this much a second, less and less up to this height in metres
 const BOUNCE = .35, DRAG = { radius: .34, grip: .7, top: 8, spray: 1 }   // how hard blood bounces off the ball, how much of it comes along, how fast at most, and how much spray flies
 const WILD = { radius: .26, grip: .8, top: 12, spray: 14 }   // the ball of the showcase hits harder
 const POUR = { right: .8, left: -.8, pace: .6, z: .4, radius: .17, speed: 2.8, delay: 1 }   // it wanders between right and left, half on the logo, half in front of it
@@ -131,10 +132,10 @@ function fill(wasm, { tank, eye, hatch, bars, id, particles, rush }) {
       // Blood clings and comes to rest by how strong gravity is, so it always needs some that points down. The rest is extra.
       const down = pull ? Math.min(Math.max(-pull[1], 3), 36) : GRAVITY
       const gravity = [down / cell[1], ...pull ? [pull[0] / cell[0], (pull[1] + down) / cell[1], pull[2] / cell[2]] : [0, 0, 0]]
-      wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, ...gravity, ...shaft, ...grate)
+      wasm.bath_move(parts, k, shape, area, thick, ...n, STEP, ...gravity, ...shaft, ...grate, BED.height / cell[1], BED.brake)
       wasm.bath_to_grid(parts, k, open1, length, au1, length, av1, length, aw1, length, u, faces, v, faces, w, faces, full, length, density, length, flow, length, blood, half, ...n)
       wasm.bath_pressure(open1, length, au1, length, av1, length, aw1, length, moved, length, density, length, flow, length, blood, half, u, faces, v, faces, w, faces, push, half, list, blocks * 3, block, blocks * 28, ...n, ROUNDS, STIFFNESS)
-      wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, shock, particles, ...n, flip, PULL)
+      wasm.bath_to_particles(parts, k, u, faces, v, faces, w, faces, full, length, shock, particles, ...n, flip, PULL, cell[1])
       bubbles = wasm.bath_bubble(parts, k, shock, particles, foam, BUBBLES * 8, bubbles, full, length, u, faces, w, faces, ...n, cell[1], 20000 / particles, STEP, steps * 7919, shape, area, thick)
       const flown = wasm.bath_fly(spray, drops * 8, spots + landed * 32, (LANDED - landed) * 8, full, length, wet, length, shape, area, thick, ...n, STEP, ...gravity, ...shaft)
       landed += flown >>> 16
